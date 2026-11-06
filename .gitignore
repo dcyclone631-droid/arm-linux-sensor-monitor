@@ -1,0 +1,38 @@
+# Qt build output
+Makefile
+Makefile.*
+.qmake.stash
+*.o
+*.obj
+*.exe
+*.dll
+moc_*.cpp
+ui_*.h
+debug/
+release/
+build-*/
+*.pro.user
+*.pro.user.*
+
+# Kernel module build output
+*.ko
+*.mod
+*.mod.c
+*.cmd
+*.order
+*.symvers
+.tmp_versions/
+modules.order
+Module.symvers
+
+# Prebuilt test binaries without extensions
+driver_demo_2440/**/adxl345subdrv_test/adxl345subdrv_test
+driver_demo_2440/**/max30102subdrv_test/max30102subdrv_test
+
+# Runtime logs and temporary executables
+logs/*.exe
+logs/*.log
+
+# IDE files
+.idea/
+.vscode/

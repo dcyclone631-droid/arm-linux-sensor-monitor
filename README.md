@@ -1,0 +1,59 @@
+# monitor007
+
+基于 ARM Linux、Mini2440 与 Qt Widgets 的多模态传感器监测项目。服务端读取 ADXL345 / MAX30102，通过 TCP 文本协议向 Qt 客户端推送心率、血氧、PPG、加速度与姿态数据；无硬件时使用模拟数据。
+
+## 当前能力
+
+- 模拟/真实数据源自动检测（设备节点存在时进入 REAL 模式）
+- ADXL345 三轴加速度、Roll/Pitch 计算
+- MAX30102 红光/红外采样与心率、血氧算法
+- TCP `$TYPE,...,#` 文本协议
+- Qt 客户端字节流拆包、`$DEV` / `$MON` / `$ACK` 解析与界面刷新
+- 四路实时曲线：PPG、心率趋势、三轴加速度、加速度模值
+
+## 目录
+
+```text
+monitor007/
+├── mini_sim_server.c       # C 服务端（SIM / REAL 双模式）
+├── mainwindow.*            # Qt 主窗口与 MonitorData
+├── tcpdatasource.*         # TCP 收发封装
+├── protocolparser.*        # 帧提取与 $MON/$DEV 解析
+├── chartwidget.*           # 实时曲线控件
+├── driver_demo_2440/       # ADXL345 / MAX30102 内核模块示例
+├── proto/protocol.md       # 三端共享协议
+├── logs/                   # 基线数据与验收记录
+└── PLAN-v2.md              # 工程质量改造清单
+```
+
+## 编译与运行
+
+### 服务端（Windows 模拟模式）
+
+```bash
+gcc mini_sim_server.c -O2 -o mini_sim_server.exe -lws2_32 -lm
+./mini_sim_server.exe
+```
+
+### 服务端（ARM Linux）
+
+```bash
+arm-linux-gcc mini_sim_server.c -O2 -o mini2440_server -lm
+./mini2440_server
+```
+
+### Qt 客户端
+
+使用 Qt 5.12 的 Desktop MinGW Kit 打开 `monitor007.pro`，构建并运行。默认连接地址见 `mainwindow.cpp`。
+
+## 阶段 0 基线
+
+- 采样窗口：5.300 秒
+- `$MON` 帧数：26
+- 实测帧率：4.906 帧/秒（目标 5.000，偏差 -1.88%）
+
+详细记录见 `logs/baseline-report.md`。
+
+## 状态
+
+当前处于 `dev-v2` 工程质量改造阶段 0/1，协议以 `proto/protocol.md` 为准。功能与验收状态见 `PLAN-v2.md`。
