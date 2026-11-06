@@ -136,7 +136,8 @@ def test_rate_override() -> None:
 
 
 def test_drop() -> None:
-    result = capture(["--drop", "10"], 4.2)
+    # 5 fps 下至少需要跨过 seq=10、20、30，短窗口容易只看到一次跳号。
+    result = capture(["--drop", "10"], 6.2)
     values = seqs(result)
     gaps = [b - a for a, b in zip(values, values[1:])]
     dropped = sum(1 for gap in gaps if gap == 2)

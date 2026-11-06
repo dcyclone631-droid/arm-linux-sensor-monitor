@@ -15,6 +15,7 @@ import argparse
 import ctypes
 import ctypes.wintypes as wintypes
 import datetime as dt
+import json
 import os
 import pathlib
 import re
@@ -308,6 +309,27 @@ def main() -> int:
         and soak["rss_samples"] >= 3
         and soak["rss_growth"] <= 5.0
     )
+    all_short_ok = (
+        stage1_ok and stage2_ok and qt_ok
+        and drop_ok and fragment_ok and memory_ok
+    )
+
+    snapshot = {
+        "generated": dt.datetime.now().isoformat(timespec="seconds"),
+        "stage1_ok": stage1_ok,
+        "stage2_ok": stage2_ok,
+        "qt_ok": qt_ok,
+        "drop50": drop50,
+        "soak": soak,
+        "qt_metrics": qt_metrics,
+        "stage1_output": stage1.stdout,
+        "stage2_output": stage2.stdout,
+        "qt_output": qt_text,
+    }
+    (ROOT / "logs" / "acceptance-data.json").write_text(
+        json.dumps(snapshot, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
     fps_match = re.search(r"stable-rate/fps: ([\d.]+) fps", stage1.stdout)
     fps = fps_match.group(1) if fps_match else "n/a"
@@ -327,11 +349,19 @@ def main() -> int:
         f"波动 {soak['rss_growth']:.1f} MB"
         if soak["rss_growth"] is not None else "无有效 RSS 样本"
     )
-    full_long_ok = not fragment_scaled and not memory_scaled
-    if all_short_ok and full_long_ok:
+    full_count = 6 + (0 if fragment_scaled else 1) + (0 if memory_scaled else 1)
+    if all_short_ok and full_count == 8:
         summary = "八项验收完整通过。"
     elif all_short_ok:
-        summary = "六项完整通过，第 3、8 项为缩短验证。"
+        scaled_items = []
+        if fragment_scaled:
+            scaled_items.append("第 3 项")
+        if memory_scaled:
+            scaled_items.append("第 8 项")
+        summary = (
+            f"{full_count} 项完整通过，"
+            f"{'、'.join(scaled_items)}为缩短验证。"
+        )
     else:
         summary = "存在未通过项，不能进入发布候选。"
 
@@ -362,10 +392,14 @@ def main() -> int:
     ]
 
     if fragment_scaled or memory_scaled:
+        scaled_text = []
+        if fragment_scaled:
+            scaled_text.append(f"第 3 项需跑满 {TARGET_FRAGMENT_SECONDS} 秒")
+        if memory_scaled:
+            scaled_text.append(f"第 8 项需跑满 {TARGET_MEMORY_SECONDS} 秒")
         lines.extend([
-            "> 说明：第 3、8 项本轮使用缩短时长验证；完整门槛仍需分别跑满 "
-            f"{TARGET_FRAGMENT_SECONDS} 秒和 {TARGET_MEMORY_SECONDS} 秒。"
-            "因此本报告不将这两项标记为完整通过。",
+            "> 说明：" + "；".join(scaled_text) +
+            "。本轮为缩短时长验证，不将对应项目标记为完整通过。",
             "",
         ])
 
@@ -382,7 +416,6 @@ def main() -> int:
     print(f"stage1={stage1_ok} stage2={stage2_ok} qt={qt_ok} "
           f"drop50={drop_ok} fragment={fragment_ok} memory={memory_ok}")
 
-    all_short_ok = stage1_ok and stage2_ok and qt_ok and drop_ok and fragment_ok and memory_ok
     return 0 if all_short_ok else 1
 
 

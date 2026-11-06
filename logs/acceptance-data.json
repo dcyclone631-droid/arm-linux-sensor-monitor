@@ -1,0 +1,63 @@
+{
+  "generated": "2026-11-06T19:22:56",
+  "stage1_ok": true,
+  "stage2_ok": true,
+  "qt_ok": true,
+  "drop50": {
+    "frames": 296,
+    "gaps": [
+      [
+        49,
+        51,
+        2
+      ],
+      [
+        99,
+        101,
+        2
+      ],
+      [
+        149,
+        151,
+        2
+      ],
+      [
+        199,
+        201,
+        2
+      ],
+      [
+        249,
+        251,
+        2
+      ],
+      [
+        299,
+        301,
+        2
+      ]
+    ],
+    "expected": true,
+    "malformed": 0
+  },
+  "soak": {
+    "seconds": 600.037146300001,
+    "mon": 5492,
+    "hbt": 288,
+    "malformed": 0,
+    "partial_chunks": 5493,
+    "gaps": 0,
+    "rss_min": 1.7265625,
+    "rss_max": 1.7578125,
+    "rss_growth": 0.03125,
+    "rss_samples": 114
+  },
+  "qt_metrics": {
+    "reconnect_ms": 3049,
+    "heartbeat_recovery_ms": 9057,
+    "drop_frames": 2
+  },
+  "stage1_output": "PASS  stable-rate/frames: 32 MON frames in 6.2 s\nPASS  stable-rate/sequence: all sequence gaps are 1\nPASS  stable-rate/fps: 5.0000 fps\nPASS  stable-rate/heartbeat: 2 HBT frames\nPASS  rate-override/count: 65 frames, expected about 64\nPASS  rate-override/sequence: sequence remains contiguous\nPASS  drop/gaps: detected 3 seq gaps\nPASS  drop/pattern: only expected gaps are 1 or 2\nPASS  fragment/frames: 26 MON frames reconstructed\nPASS  fragment/sequence: all frames complete and ordered\nPASS  fragment/partial-reads: 26 receive events ended inside a frame\nALL STAGE-1 CHECKS PASSED\n",
+  "stage2_output": "PASS  source-sim/frames: 12 MON frames\nPASS  source-sim/device: device=$DEV,Mini2440-SIM,v1.0.0,v1.2.4-sim,50,00:00:01#\nPASS  source-auto/frames: 12 MON frames\nPASS  source-auto/device: device=$DEV,Mini2440-SIM,v1.0.0,v1.2.4-sim,50,00:00:01#\nPASS  source-hw/fail-fast: exit code 1\nPASS  commands-sticky/get_dev: GET_DEV ACK received\nPASS  commands-sticky/start: START ACK received\nPASS  commands-split/get_dev: split command reassembled\nPASS  stop/ack: STOP ACK received\nPASS  shutdown/graceful: exit code 0\nALL STAGE-2 CHECKS PASSED\n",
+  "qt_output": "********* Start testing of Stage3ClientTest *********\nConfig: Using QtTest library 5.12.9, Qt 5.12.9 (x86_64-little_endian-llp64 shared (dynamic) release build; by GCC 7.3.0)\nPASS   : Stage3ClientTest::initTestCase()\nQINFO  : Stage3ClientTest::reconnectHeartbeatAndDropStats() drop_frames= 2 drop_rate= \"40.0%\"\nQINFO  : Stage3ClientTest::reconnectHeartbeatAndDropStats() reconnect_ms= 3049\nQINFO  : Stage3ClientTest::reconnectHeartbeatAndDropStats() heartbeat_recovery_ms= 9057\nPASS   : Stage3ClientTest::reconnectHeartbeatAndDropStats()\nPASS   : Stage3ClientTest::cleanupTestCase()\nTotals: 3 passed, 0 failed, 0 skipped, 0 blacklisted, 12652ms\n********* Finished testing of Stage3ClientTest *********\n"
+}
