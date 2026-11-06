@@ -4,12 +4,14 @@
 
 ## 当前能力
 
-- 模拟/真实数据源自动检测（设备节点存在时进入 REAL 模式）
+- `data_source_t` 统一数据源接口，支持 `--source auto|sim|hw`
+- 独立 50 Hz 采集线程与发送侧单样本环形缓冲解耦，优先发送最新数据
 - ADXL345 三轴加速度、Roll/Pitch 计算
 - MAX30102 红光/红外采样与心率、血氧算法
 - TCP `$TYPE,...,#` 文本协议
 - `$MON` 递增序号与 `$HBT` 心跳帧
 - 单调时钟绝对定时，支持 `--rate` / `--drop` / `--fragment` 故障注入
+- 命令缓冲区支持 TCP 粘包、拆包；SIGINT / SIGTERM / Ctrl+Break 优雅退出
 - Qt 客户端字节流拆包、`$DEV` / `$MON` / `$ACK` 解析与界面刷新（兼容有/无 `seq`）
 - 四路实时曲线：PPG、心率趋势、三轴加速度、加速度模值
 
@@ -24,6 +26,7 @@ monitor007/
 ├── chartwidget.*           # 实时曲线控件
 ├── driver_demo_2440/       # ADXL345 / MAX30102 内核模块示例
 ├── proto/protocol.md       # 三端共享协议
+├── tools/                  # 阶段验收脚本
 ├── logs/                   # 基线数据与验收记录
 └── PLAN-v2.md              # 工程质量改造清单
 ```
@@ -34,7 +37,8 @@ monitor007/
 
 ```bash
 gcc mini_sim_server.c -O2 -o mini_sim_server.exe -lws2_32 -lwinmm -lm
-./mini_sim_server.exe --rate 200
+./mini_sim_server.exe --source sim --rate 200
+./mini_sim_server.exe --source auto
 ./mini_sim_server.exe --drop 10
 ./mini_sim_server.exe --fragment
 ```
@@ -42,8 +46,8 @@ gcc mini_sim_server.c -O2 -o mini_sim_server.exe -lws2_32 -lwinmm -lm
 ### 服务端（ARM Linux）
 
 ```bash
-arm-linux-gcc mini_sim_server.c -O2 -o mini2440_server -lm
-./mini2440_server
+arm-linux-gcc mini_sim_server.c -O2 -o mini2440_server -lm -pthread
+./mini2440_server --source auto
 ```
 
 ### Qt 客户端
@@ -66,6 +70,14 @@ python tools/verify_stage1.py
 
 覆盖稳定帧率、序号连续性、`--rate`、`--drop`、`--fragment` 与心跳帧。当前结果见 `logs/stage1-report.md`。
 
+## 阶段 2 验收
+
+```bash
+python tools/verify_stage2.py
+```
+
+覆盖 SIM/AUTO/HW 数据源选择、命令粘包/拆包、STOP 响应与信号优雅退出，并回归阶段 1 全部协议测试。当前结果见 `logs/stage2-report.md`。
+
 ## 状态
 
-当前处于 `dev-v2` 工程质量改造阶段 1，协议以 `proto/protocol.md` 为准。功能与验收状态见 `PLAN-v2.md`。
+当前处于 `dev-v2` 工程质量改造阶段 2，协议以 `proto/protocol.md` 为准。功能与验收状态见 `PLAN-v2.md`。

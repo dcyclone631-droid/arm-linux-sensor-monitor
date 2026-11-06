@@ -15,6 +15,10 @@
 /* ================================================================
  *  1. 头文件 & 宏定义
  * ================================================================ */
+#if defined(_WIN32) && !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0600          /* Condition Variable: Windows Vista+ */
+#endif
+
 #include <stdio.h>
 
 #include <stdlib.h>
@@ -24,12 +28,15 @@
 #include <math.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
 #include <sys/types.h>          /* ssize_t, 兼容老 Linux */
 
 #ifdef _WIN32
     #include <winsock2.h>
     #include <windows.h>
     #include <mmsystem.h>
+    #include <process.h>
     #pragma comment(lib, "ws2_32.lib")
     #pragma comment(lib, "winmm.lib")
     #define close closesocket
@@ -40,24 +47,36 @@
     #include <sys/select.h>
     #include <netinet/in.h>
     #include <arpa/inet.h>
+    #include <pthread.h>
 #endif
 
 #define PORT                    9000
 #define DEFAULT_RATE_MS         200             /* 默认 5 帧/秒 */
 #define MIN_RATE_MS             10
 #define MAX_RATE_MS             5000
+#define ACQ_INTERVAL_US         20000LL         /* 采集线程 50 Hz */
 #define HBT_INTERVAL_US         2000000LL       /* 心跳周期 2 秒 */
 #define FRAGMENT_DELAY_US       100000LL        /* 拆包片段间隔 100 ms */
 #define FRAME_BUF_SIZE          512
+#define CMD_BUF_SIZE            1024
+#define RING_CAPACITY           256
+
+typedef enum {
+    SOURCE_AUTO = 0,
+    SOURCE_SIM,
+    SOURCE_HW
+} source_mode_t;
 
 typedef struct {
-    int fragment;       /* --fragment: 每帧拆成两次 send */
-    int drop_every;     /* --drop N: 每 N 帧丢 1 帧, 0=不丢 */
-    int rate_ms;        /* --rate R: 下发周期, 毫秒 */
+    int fragment;           /* --fragment: 每帧拆成两次 send */
+    int drop_every;         /* --drop N: 每 N 帧丢 1 帧, 0=不丢 */
+    int rate_ms;            /* --rate R: 下发周期, 毫秒 */
+    source_mode_t source;   /* --source auto|sim|hw */
 } sim_options_t;
 
-static sim_options_t g_opts = { 0, 0, DEFAULT_RATE_MS };
+static sim_options_t g_opts = { 0, 0, DEFAULT_RATE_MS, SOURCE_AUTO };
 static long long     g_start_us = 0;
+static volatile sig_atomic_t g_stop_requested = 0;
 
 /* MAX30102 算法参数 */
 #define FS                      100
@@ -516,10 +535,10 @@ static void ppg_run_algorithm(void)
  *  6. 数据生成
  * ================================================================ */
 
-/* ---- 模拟数据生成 ---- */
+/* ---- 模拟数据生成（tick 以 50 Hz 采集节拍推进） ---- */
 static void generate_sim_data(monitor_data_t *out, int tick)
 {
-    double t = tick * 0.2;
+    double t = tick * 0.02;
 
     out->ax = 0.02 * sin(t * 1.7) + 0.005 * ((double)rand() / RAND_MAX - 0.5);
     out->ay = 0.03 * cos(t * 2.1) + 0.005 * ((double)rand() / RAND_MAX - 0.5);
@@ -546,10 +565,10 @@ static void generate_sim_data(monitor_data_t *out, int tick)
     out->roll  = 3.0 * cos(t * 0.25);
     out->yaw   = 45.0 + 5.0 * sin(t * 0.15);
 
-    if (tick % 50 < 45) {
+    if (tick % 500 < 450) {
         out->motion  = "STATIC";
         out->quality = "GOOD";
-    } else if (tick % 50 < 48) {
+    } else if (tick % 500 < 480) {
         out->motion  = "WALK";
         out->quality = "MID";
     } else {
@@ -560,8 +579,8 @@ static void generate_sim_data(monitor_data_t *out, int tick)
     out->contact = "OK";
     out->alarm   = "NORMAL";
 
-    if (tick % 200 == 0 && tick > 0)  out->alarm = "LOW_ALARM";
-    if (tick % 500 == 0 && tick > 0)  out->alarm = "FALL_WARNING";
+    if (tick % 2000 == 0 && tick > 0)  out->alarm = "LOW_ALARM";
+    if (tick % 5000 == 0 && tick > 0)  out->alarm = "FALL_WARNING";
 
     time_t now = time(NULL);
     struct tm *tm_info = localtime(&now);
@@ -666,7 +685,89 @@ static void generate_real_data(monitor_data_t *out)
 }
 
 /* ================================================================
- *  7. 调度、发送与命令行工具
+ *  7. 数据源抽象（SIM / HW）
+ * ================================================================ */
+
+typedef struct {
+    const char *name;
+    int  (*open)(void);
+    int  (*read)(monitor_data_t *out, int tick);
+    void (*close)(void);
+} data_source_t;
+
+static int sim_source_open(void)
+{
+    g_mode = 0;
+    printf("[SOURCE] SIM selected\n");
+    return 0;
+}
+
+static int sim_source_read(monitor_data_t *out, int tick)
+{
+    generate_sim_data(out, tick);
+    return 0;
+}
+
+static void sim_source_close(void)
+{
+}
+
+static int hw_source_open(void)
+{
+    if (!sensors_init())
+        return -1;
+    g_mode = 1;
+    printf("[SOURCE] HW selected\n");
+    return 0;
+}
+
+static int hw_source_read(monitor_data_t *out, int tick)
+{
+    (void)tick;
+    generate_real_data(out);
+    return 0;
+}
+
+static void hw_source_close(void)
+{
+    sensors_close();
+}
+
+static const data_source_t g_sim_source = {
+    "sim", sim_source_open, sim_source_read, sim_source_close
+};
+
+static const data_source_t g_hw_source = {
+    "hw", hw_source_open, hw_source_read, hw_source_close
+};
+
+static const data_source_t *g_source = &g_sim_source;
+
+static int open_selected_source(void)
+{
+    if (g_opts.source == SOURCE_SIM) {
+        g_source = &g_sim_source;
+        return g_source->open();
+    }
+    if (g_opts.source == SOURCE_HW) {
+        g_source = &g_hw_source;
+        if (g_source->open() == 0)
+            return 0;
+        fprintf(stderr, "hardware source requested but sensors are unavailable\n");
+        return -1;
+    }
+
+    /* auto: 优先真实硬件，设备节点不存在时回退模拟源 */
+    g_source = &g_hw_source;
+    if (g_source->open() == 0)
+        return 0;
+    printf("[SOURCE] hardware unavailable, falling back to SIM\n");
+    g_source = &g_sim_source;
+    return g_source->open();
+}
+
+/* ================================================================
+ *  8. 调度、发送与命令行工具
  * ================================================================ */
 
 /* 返回单调时钟微秒数；系统时间跳变不会影响发送节拍。 */
@@ -757,7 +858,227 @@ static int parse_int_option(const char *text, int min_value, int max_value,
 }
 
 /* ================================================================
- *  8. 帧构建函数
+ *  9. 采集线程与单样本环形缓冲
+ *
+ *  采集线程固定 50 Hz 写入，发送侧按 --rate 取走“最新”样本。
+ *  缓冲满或发送较慢时丢弃旧样本，保证界面看到的是当前状态，
+ *  而不是几秒前的历史数据。
+ * ================================================================ */
+
+#ifdef _WIN32
+typedef CRITICAL_SECTION  ring_mutex_t;
+typedef CONDITION_VARIABLE ring_cond_t;
+typedef HANDLE            acq_thread_t;
+#else
+typedef pthread_mutex_t   ring_mutex_t;
+typedef pthread_cond_t    ring_cond_t;
+typedef pthread_t         acq_thread_t;
+#endif
+
+static ring_mutex_t g_ring_mutex;
+static ring_cond_t  g_ring_cond;
+static monitor_data_t g_ring[RING_CAPACITY];
+static int g_ring_head = 0;
+static int g_ring_tail = 0;
+static int g_ring_count = 0;
+static volatile int g_acq_running = 0;
+static acq_thread_t g_acq_thread;
+static int g_acq_thread_valid = 0;
+
+static void ring_sync_init(void)
+{
+#ifdef _WIN32
+    InitializeCriticalSection(&g_ring_mutex);
+    InitializeConditionVariable(&g_ring_cond);
+#else
+    pthread_mutex_init(&g_ring_mutex, NULL);
+    pthread_cond_init(&g_ring_cond, NULL);
+#endif
+}
+
+static void ring_sync_destroy(void)
+{
+#ifdef _WIN32
+    DeleteCriticalSection(&g_ring_mutex);
+#else
+    pthread_cond_destroy(&g_ring_cond);
+    pthread_mutex_destroy(&g_ring_mutex);
+#endif
+}
+
+static void ring_lock(void)
+{
+#ifdef _WIN32
+    EnterCriticalSection(&g_ring_mutex);
+#else
+    pthread_mutex_lock(&g_ring_mutex);
+#endif
+}
+
+static void ring_unlock(void)
+{
+#ifdef _WIN32
+    LeaveCriticalSection(&g_ring_mutex);
+#else
+    pthread_mutex_unlock(&g_ring_mutex);
+#endif
+}
+
+static void ring_notify_all(void)
+{
+#ifdef _WIN32
+    WakeAllConditionVariable(&g_ring_cond);
+#else
+    pthread_cond_broadcast(&g_ring_cond);
+#endif
+}
+
+static void ring_wait(void)
+{
+#ifdef _WIN32
+    SleepConditionVariableCS(&g_ring_cond, &g_ring_mutex, INFINITE);
+#else
+    pthread_cond_wait(&g_ring_cond, &g_ring_mutex);
+#endif
+}
+
+static void ring_clear(void)
+{
+    ring_lock();
+    g_ring_head = 0;
+    g_ring_tail = 0;
+    g_ring_count = 0;
+    ring_unlock();
+}
+
+/* 新样本入队；满时覆盖最旧样本。 */
+static void ring_push(const monitor_data_t *data)
+{
+    ring_lock();
+    if (g_ring_count == RING_CAPACITY) {
+        g_ring_tail = (g_ring_tail + 1) % RING_CAPACITY;
+        g_ring_count--;
+    }
+    g_ring[g_ring_head] = *data;
+    g_ring_head = (g_ring_head + 1) % RING_CAPACITY;
+    g_ring_count++;
+#ifdef _WIN32
+    WakeConditionVariable(&g_ring_cond);
+#else
+    pthread_cond_signal(&g_ring_cond);
+#endif
+    ring_unlock();
+}
+
+/* 只返回最新样本，并丢弃更旧的积压样本。 */
+static int ring_pop_latest(monitor_data_t *out, int *discarded)
+{
+    int latest;
+    ring_lock();
+    while (g_ring_count == 0 && g_acq_running && !g_stop_requested)
+        ring_wait();
+
+    if (g_ring_count == 0) {
+        ring_unlock();
+        return 0;
+    }
+
+    latest = (g_ring_head - 1 + RING_CAPACITY) % RING_CAPACITY;
+    *out = g_ring[latest];
+    if (discarded)
+        *discarded = g_ring_count - 1;
+    g_ring_count = 0;
+    g_ring_tail = g_ring_head;
+    ring_unlock();
+    return 1;
+}
+
+static void acquisition_loop(void)
+{
+    int tick = 0;
+    long long next_acq_us = monotonic_us();
+
+    while (g_acq_running && !g_stop_requested) {
+        monitor_data_t data;
+        memset(&data, 0, sizeof(data));
+
+        if (g_source->read(&data, tick) == 0) {
+            ring_push(&data);
+        } else {
+            printf("[ACQ] source read failed at tick=%d\n", tick);
+        }
+
+        tick++;
+        next_acq_us += ACQ_INTERVAL_US;
+        if (next_acq_us < monotonic_us())
+            next_acq_us = monotonic_us();
+        sleep_until_us(next_acq_us);
+    }
+}
+
+#ifdef _WIN32
+static unsigned __stdcall acquisition_entry(void *arg)
+{
+    (void)arg;
+    acquisition_loop();
+    return 0;
+}
+#else
+static void *acquisition_entry(void *arg)
+{
+    (void)arg;
+    acquisition_loop();
+    return NULL;
+}
+#endif
+
+static int acquisition_start(void)
+{
+    if (g_acq_thread_valid)
+        return 0;
+
+    ring_clear();
+    g_acq_running = 1;
+#ifdef _WIN32
+    {
+        uintptr_t handle = _beginthreadex(NULL, 0, acquisition_entry, NULL, 0, NULL);
+        if (handle == 0) {
+            g_acq_running = 0;
+            return -1;
+        }
+        g_acq_thread = (HANDLE)handle;
+    }
+#else
+    if (pthread_create(&g_acq_thread, NULL, acquisition_entry, NULL) != 0) {
+        g_acq_running = 0;
+        return -1;
+    }
+#endif
+    g_acq_thread_valid = 1;
+    return 0;
+}
+
+static void acquisition_stop(void)
+{
+    if (!g_acq_thread_valid)
+        return;
+
+    ring_lock();
+    g_acq_running = 0;
+    ring_notify_all();
+    ring_unlock();
+
+#ifdef _WIN32
+    WaitForSingleObject(g_acq_thread, INFINITE);
+    CloseHandle(g_acq_thread);
+#else
+    pthread_join(g_acq_thread, NULL);
+#endif
+    g_acq_thread_valid = 0;
+}
+
+/* ================================================================
+ *  10. 帧构建函数
  * ================================================================ */
 
 static int build_dev_frame(char *out, int outlen, int uptime_sec)
@@ -798,7 +1119,7 @@ static int build_hbt_frame(char *out, int outlen, long uptime_sec)
 }
 
 /* ================================================================
- *  8. 工具函数
+ *  11. 工具函数
  * ================================================================ */
 
 static void print_usage(const char *program)
@@ -807,6 +1128,7 @@ static void print_usage(const char *program)
     printf("Usage: %s [options]\n", program);
     printf("  --rate R       send period in ms (default %d, range %d-%d)\n",
            DEFAULT_RATE_MS, MIN_RATE_MS, MAX_RATE_MS);
+    printf("  --source S     data source: auto|sim|hw (default auto)\n");
     printf("  --drop N       drop every N-th $MON frame\n");
     printf("  --fragment     split each $MON frame into two TCP writes\n");
     printf("  --help         show this help\n");
@@ -833,6 +1155,24 @@ static int parse_args(int argc, char **argv)
         }
         if (strcmp(arg, "--fragment") == 0) {
             g_opts.fragment = 1;
+            continue;
+        }
+        if (strncmp(arg, "--source", 8) == 0) {
+            const char *value = NULL;
+            if (arg[8] == '=')
+                value = arg + 9;
+            else if (arg[8] == '\0' && i + 1 < argc)
+                value = argv[++i];
+            if (value && strcmp(value, "auto") == 0) {
+                g_opts.source = SOURCE_AUTO;
+            } else if (value && strcmp(value, "sim") == 0) {
+                g_opts.source = SOURCE_SIM;
+            } else if (value && strcmp(value, "hw") == 0) {
+                g_opts.source = SOURCE_HW;
+            } else {
+                fprintf(stderr, "invalid --source value (auto|sim|hw)\n");
+                return -1;
+            }
             continue;
         }
         if (strncmp(arg, "--drop", 6) == 0) {
@@ -885,8 +1225,114 @@ static int socket_readable(int fd, long timeout_us)
 #endif
 }
 
+/* 返回 0 表示收到 STOP，1 表示继续。 */
+static int handle_command_frame(const char *cmd, int client_fd,
+                                time_t start_time, int *uptime_sec)
+{
+    char frame[FRAME_BUF_SIZE];
+    char ack[FRAME_BUF_SIZE];
+    int len;
+
+    printf("[RECV] %s\n", cmd);
+
+    if (strstr(cmd, "GET_DEV")) {
+        *uptime_sec = (int)(time(NULL) - start_time) + 1;
+        len = build_dev_frame(frame, FRAME_BUF_SIZE, *uptime_sec);
+        send_all(client_fd, frame, len);
+        printf("[SEND] %s\n", frame);
+
+        len = build_ack_frame(ack, FRAME_BUF_SIZE, "GET_DEV", "OK", "");
+        send_all(client_fd, ack, len);
+        printf("[SEND] %s\n", ack);
+    }
+    if (strstr(cmd, "START")) {
+        len = build_ack_frame(ack, FRAME_BUF_SIZE,
+                              "START", "OK", "STREAM ALWAYS ON");
+        send_all(client_fd, ack, len);
+        printf("[SEND] %s\n", ack);
+    }
+    if (strstr(cmd, "STOP")) {
+        len = build_ack_frame(ack, FRAME_BUF_SIZE,
+                              "STOP", "OK", "stream stopped");
+        send_all(client_fd, ack, len);
+        printf("[SEND] %s\n", ack);
+        printf("[SERVER] client requested STOP, closing.\n");
+        return 0;
+    }
+    if (strstr(cmd, "MODE")) {
+        const char *mode_str = g_mode ? "REAL" : "SIM";
+        len = build_ack_frame(ack, FRAME_BUF_SIZE, "MODE", mode_str,
+                              g_mode ? "hardware sensors" : "simulation");
+        send_all(client_fd, ack, len);
+        printf("[SEND] %s\n", ack);
+    }
+
+    return 1;
+}
+
+/* 从累积缓冲区中消费所有完整命令帧，支持粘包与半包。 */
+static int consume_command_buffer(char *buffer, int *length, int client_fd,
+                                  time_t start_time, int *uptime_sec)
+{
+    while (1) {
+        int start = -1;
+        int end = -1;
+        int i;
+        int frame_len;
+        int remaining;
+        char cmd[CMD_BUF_SIZE];
+
+        for (i = 0; i < *length; i++) {
+            if (buffer[i] == '$') {
+                start = i;
+                break;
+            }
+        }
+        if (start < 0) {
+            *length = 0;
+            buffer[0] = '\0';
+            return 1;
+        }
+
+        for (i = start + 1; i < *length; i++) {
+            if (buffer[i] == '#') {
+                end = i;
+                break;
+            }
+        }
+        if (end < 0) {
+            if (start > 0) {
+                memmove(buffer, buffer + start, (size_t)(*length - start));
+                *length -= start;
+                buffer[*length] = '\0';
+            }
+            return 1;
+        }
+
+        frame_len = end - start + 1;
+        if (frame_len >= (int)sizeof(cmd))
+            frame_len = (int)sizeof(cmd) - 1;
+        memcpy(cmd, buffer + start, (size_t)frame_len);
+        cmd[frame_len] = '\0';
+
+        remaining = *length - (end + 1);
+        memmove(buffer, buffer + end + 1, (size_t)remaining);
+        *length = remaining;
+        buffer[*length] = '\0';
+
+        if (!handle_command_frame(cmd, client_fd, start_time, uptime_sec))
+            return 0;
+    }
+}
+
+static void request_stop(int sig)
+{
+    (void)sig;
+    g_stop_requested = 1;
+}
+
 /* ================================================================
- *  9. 主函数
+ *  12. 主函数
  * ================================================================ */
 
 int main(int argc, char **argv)
@@ -910,9 +1356,24 @@ int main(int argc, char **argv)
     srand((unsigned int)time(NULL));
     g_start_us = monotonic_us();
 
-    /* ---- 传感器初始化 & 模式检测 ---- */
-    sensors_init();
-    printf("\n");
+    signal(SIGINT, request_stop);
+    signal(SIGTERM, request_stop);
+#ifdef SIGBREAK
+    signal(SIGBREAK, request_stop);
+#endif
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_IGN);
+#endif
+
+    ring_sync_init();
+    if (open_selected_source() != 0) {
+        ring_sync_destroy();
+#ifdef _WIN32
+        timeEndPeriod(1);
+        WSACleanup();
+#endif
+        return 1;
+    }
 
     int server_fd, client_fd;
     struct sockaddr_in addr;
@@ -921,7 +1382,8 @@ int main(int argc, char **argv)
     server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) {
         perror("socket");
-        sensors_close();
+        g_source->close();
+        ring_sync_destroy();
         return 1;
     }
 
@@ -937,35 +1399,50 @@ int main(int argc, char **argv)
     if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("bind");
         close(server_fd);
-        sensors_close();
+        g_source->close();
+        ring_sync_destroy();
         return 1;
     }
 
     if (listen(server_fd, 1) < 0) {
         perror("listen");
         close(server_fd);
-        sensors_close();
+        g_source->close();
+        ring_sync_destroy();
         return 1;
     }
 
     print_usage(argv[0]);
-    printf("[CFG] interval=%dms fragment=%s dropEvery=%d\n",
-           g_opts.rate_ms, g_opts.fragment ? "on" : "off", g_opts.drop_every);
+    printf("[CFG] source=%s interval=%dms fragment=%s dropEvery=%d\n",
+           g_source->name, g_opts.rate_ms,
+           g_opts.fragment ? "on" : "off", g_opts.drop_every);
     printf("[SERVER] listening on 0.0.0.0:%d ...\n", PORT);
 
     /* ---- 主循环: 一次接受一个客户端 ---- */
-    while (1) {
+    while (!g_stop_requested) {
         printf("[SERVER] waiting for client...\n");
+        if (socket_readable(server_fd, 200000) <= 0) {
+            if (g_stop_requested)
+                break;
+            continue;
+        }
         client_fd = accept(server_fd, NULL, NULL);
         if (client_fd < 0) {
+            if (g_stop_requested)
+                break;
             perror("accept");
             continue;
         }
         printf("[SERVER] client connected. (mode=%s)\n",
                g_mode ? "REAL" : "SIM");
 
-        /* 每次连接重置 PPG 缓冲 */
+        /* 每次连接重置生理算法状态，并启动独立的 50 Hz 采集线程。 */
         ppg_buffer_reset();
+        if (acquisition_start() != 0) {
+            fprintf(stderr, "[ACQ] failed to start acquisition thread\n");
+            close(client_fd);
+            continue;
+        }
 
         time_t start_time = time(NULL);
         char frame[FRAME_BUF_SIZE];
@@ -975,74 +1452,48 @@ int main(int argc, char **argv)
         printf("[SEND] %s\n", frame);
 
         unsigned long seq = 0;
-        int tick = 0;
         int running = 1;
+        char cmd_buf[CMD_BUF_SIZE];
+        int  cmd_len = 0;
         long long next_send_us = monotonic_us();
         long long last_hbt_us  = monotonic_us();
-        while (running) {
-            /* ---- 非阻塞接收命令 ---- */
-            char recv_buf[256];
-            int  readable = socket_readable(client_fd, 0);
-            int  n = -1;
+        cmd_buf[0] = '\0';
+
+        while (running && !g_stop_requested) {
+            /* ---- 非阻塞接收命令，先累积再按 '#' 分帧 ---- */
+            int readable = socket_readable(client_fd, 0);
             if (readable > 0) {
-                n = recv(client_fd, recv_buf, sizeof(recv_buf) - 1, 0);
-            }
-            if (n > 0) {
-                recv_buf[n] = '\0';
-                printf("[RECV] %s\n", recv_buf);
-
-                char ack[FRAME_BUF_SIZE];
-                if (strstr(recv_buf, "GET_DEV")) {
-                    uptime_sec = (int)(time(NULL) - start_time) + 1;
-                    len = build_dev_frame(frame, FRAME_BUF_SIZE, uptime_sec);
-                    send_all(client_fd, frame, len);
-                    printf("[SEND] %s\n", frame);
-
-                    len = build_ack_frame(ack, FRAME_BUF_SIZE,
-                                          "GET_DEV", "OK", "");
-                    send_all(client_fd, ack, len);
-                    printf("[SEND] %s\n", ack);
-                }
-                if (strstr(recv_buf, "START")) {
-                    len = build_ack_frame(ack, FRAME_BUF_SIZE,
-                                          "START", "OK", "STREAM ALWAYS ON");
-                    send_all(client_fd, ack, len);
-                    printf("[SEND] %s\n", ack);
-                }
-                if (strstr(recv_buf, "STOP")) {
-                    /* 客户端请求停止数据流, 断开当前连接 */
-                    len = build_ack_frame(ack, FRAME_BUF_SIZE,
-                                          "STOP", "OK", "stream stopped");
-                    send_all(client_fd, ack, len);
-                    printf("[SEND] %s\n", ack);
-                    printf("[SERVER] client requested STOP, closing.\n");
+                char recv_buf[256];
+                int n = recv(client_fd, recv_buf, sizeof(recv_buf), 0);
+                if (n > 0) {
+                    if (cmd_len + n >= CMD_BUF_SIZE) {
+                        printf("[CMD] buffer overflow, discarding partial data\n");
+                        cmd_len = 0;
+                    }
+                    memcpy(cmd_buf + cmd_len, recv_buf, (size_t)n);
+                    cmd_len += n;
+                    cmd_buf[cmd_len] = '\0';
+                    if (!consume_command_buffer(cmd_buf, &cmd_len, client_fd,
+                                                start_time, &uptime_sec)) {
+                        running = 0;
+                        break;
+                    }
+                } else if (n == 0) {
+                    printf("[SERVER] client disconnected.\n");
                     running = 0;
                     break;
                 }
-                if (strstr(recv_buf, "MODE")) {
-                    /* 查询/切换模式命令 */
-                    const char *mode_str = g_mode ? "REAL" : "SIM";
-                    len = build_ack_frame(ack, FRAME_BUF_SIZE,
-                                          "MODE", mode_str,
-                                          g_mode ? "hardware sensors" : "simulation");
-                    send_all(client_fd, ack, len);
-                    printf("[SEND] %s\n", ack);
-                }
-            } else if (readable < 0 || (readable > 0 && n == 0)) {
+            } else if (readable < 0) {
                 printf("[SERVER] client disconnected.\n");
                 running = 0;
                 break;
             }
 
-            /* ---- 周期发送 $MON ---- */
+            /* ---- 从环形缓冲取当前最新样本并发送 $MON ---- */
             monitor_data_t data;
-            memset(&data, 0, sizeof(data));
-
-            if (g_mode == 1) {
-                generate_real_data(&data);
-            } else {
-                generate_sim_data(&data, tick);
-            }
+            int discarded = 0;
+            if (!ring_pop_latest(&data, &discarded))
+                break;
 
             len = build_mon_frame(frame, FRAME_BUF_SIZE, seq, &data);
             {
@@ -1061,13 +1512,12 @@ int main(int argc, char **argv)
                 }
             }
 
-            if (tick % 25 == 0) {  /* 每 25 帧打印一次 */
-                printf("[SEND] tick=%d seq=%lu mode=%s HR=%d SpO2=%d Contact=%s\n",
-                       tick, seq, g_mode ? "REAL" : "SIM",
-                       data.hr, data.spo2, data.contact);
+            if (seq % 25 == 0) {  /* 每 25 帧打印一次 */
+                printf("[SEND] seq=%lu mode=%s HR=%d SpO2=%d Contact=%s discarded=%d\n",
+                       seq, g_mode ? "REAL" : "SIM",
+                       data.hr, data.spo2, data.contact, discarded);
             }
 
-            tick++;
             seq++;
 
             /* ---- 心跳帧独立发送，不参与丢帧/拆包注入 ---- */
@@ -1088,14 +1538,19 @@ int main(int argc, char **argv)
             sleep_until_us(next_send_us);
         }
 
+        acquisition_stop();
         close(client_fd);
         printf("[SERVER] connection closed.\n\n");
     }
 
+    acquisition_stop();
     close(server_fd);
-    sensors_close();
+    g_source->close();
+    ring_sync_destroy();
+    printf("[SERVER] stopped cleanly.\n");
 
 #ifdef _WIN32
+    timeEndPeriod(1);
     WSACleanup();
 #endif
 
