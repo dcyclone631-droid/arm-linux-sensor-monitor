@@ -2,6 +2,22 @@
 
 基于 ARM Linux、Mini2440 与 Qt Widgets 的多模态传感器监测项目。服务端读取 ADXL345 / MAX30102，通过 TCP 文本协议向 Qt 客户端推送心率、血氧、PPG、加速度与姿态数据；无硬件时使用模拟数据。
 
+## 架构
+
+```text
+                    TCP :9000 / $TYPE,...,#
+  Qt Widgets  <──────────────────────────────  C 服务端
+  连接配置                                          │
+  拆包/解析                                         ├─ data_source_t
+  断线重连                                          │    ├─ SIM（数学模拟）
+  心跳看门狗                                        │    └─ HW（/dev/adxl345 + /dev/max30102）
+  seq 丢帧统计                                      │
+                                                   ├─ 50 Hz 采集线程
+                                                   └─ 单样本环形缓冲 → 5 Hz 发送侧
+```
+
+服务端采集和下发解耦：采集线程固定 50 Hz 读数据源，发送侧按 `--rate` 取最新样本。缓冲中的旧样本会被丢弃，避免发送慢时出现数秒显示延迟；需要完整波形时应改为批量帧。
+
 ## 当前能力
 
 - `data_source_t` 统一数据源接口，支持 `--source auto|sim|hw`
@@ -28,9 +44,10 @@ monitor007/
 ├── protocolparser.*        # 帧提取与 $MON/$DEV 解析
 ├── chartwidget.*           # 实时曲线控件
 ├── driver_demo_2440/       # ADXL345 / MAX30102 内核模块示例
-├── proto/protocol.md       # 三端共享协议
+├── proto/protocol.md       # 三端共享协议（v2 冻结）
+├── docs/interview-cards.md # 面试讲解素材
 ├── tests/client/           # Qt 集成测试（重连/心跳/丢帧）
-├── tools/                  # 服务端阶段验收脚本
+├── tools/                  # 阶段与最终验收脚本
 ├── logs/                   # 基线数据与验收记录
 └── PLAN-v2.md              # 工程质量改造清单
 ```
@@ -104,6 +121,32 @@ Qt 集成测试覆盖：
 
 当前结果见 `logs/stage3-report.md`，原始测试日志见 `logs/stage3-qt-test.txt`。
 
+## 阶段 4 最终验收
+
+```bash
+python tools/final_acceptance.py
+```
+
+当前 180 秒验收结果见 `logs/acceptance-report.md`：
+
+- 节拍精度：5.0000 fps
+- `--drop 50`：6 次准确跳号
+- 半帧处理：1653 帧无断裂，1654 次半帧读取
+- 命令粘包、断线恢复、心跳超时、数据源切换：通过
+- 内存稳定：180 秒内私有内存波动 0.0 MB
+
+其中半帧 10 分钟、内存 2 小时属于长稳发布门槛。正式跑满可使用：
+
+```bash
+python tools/final_acceptance.py --soak-seconds 7200
+```
+
+该命令同时覆盖 600 秒半帧门槛和 7200 秒内存门槛；未跑满前不应宣称“八项全部通过”。
+
+## 面试素材
+
+[docs/interview-cards.md](docs/interview-cards.md) 记录文本协议、绝对定时、环形缓冲、心跳和粘包处理的 30 秒讲法，数据均对应本仓库验收记录。
+
 ## 状态
 
-当前处于 `dev-v2` 工程质量改造阶段 3，协议以 `proto/protocol.md` 为准。功能与验收状态见 `PLAN-v2.md`。
+当前处于 `dev-v2` 阶段 4 发布候选：协议 v2 已冻结，六项验收完整通过，两项长稳门槛完成缩短验证。正式长稳跑满后再合并 `main`。功能和验收状态见 `PLAN-v2.md`。

@@ -62,7 +62,9 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(dropLabel->text().contains("2 帧"), 2000);
         QVERIFY2(dropLabel->text().contains("40.0%"),
                  qPrintable("unexpected drop stats: " + dropLabel->text()));
-        qInfo().noquote() << "drop_stats=" << dropLabel->text();
+        const QStringList dropParts = dropLabel->text().split(' ');
+        qInfo() << "drop_frames=" << dropParts.value(0).toInt()
+                << "drop_rate=" << dropParts.value(3);
 
         // Server-side disconnect must trigger the 3 s reconnect timer.
         QElapsedTimer reconnectTimer;
