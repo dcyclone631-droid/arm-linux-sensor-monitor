@@ -63,48 +63,43 @@ bool parseMonFrame(const QString &frame, MonitorData *out)
 
     // 按逗号分割
     QStringList fields = body.split(',');
-    if (fields.size() < 17) return false;
 
-    // 序号  字段      含义
-    //  0   $MON     帧类型 (已删除)
-    //  1   ax       X 轴加速度
-    //  2   ay       Y 轴加速度
-    //  3   az       Z 轴加速度
-    //  4   acc      加速度模值
-    //  5   hr       心率
-    //  6   spo2     血氧
-    //  7   red      红光原始值
-    //  8   ir       红外原始值
-    //  9   pitch    俯仰角
-    // 10   roll     翻滚角
-    // 11   yaw      偏航角
-    // 12   motion   运动状态
-    // 13   quality  信号质量
-    // 14   contact  接触状态
-    // 15   alarm    告警状态
-    // 16   time     时间
+    // v2: $MON,seq,ax,...,time# (18 字段)
+    // v1: $MON,ax,...,time#      (17 字段, 兼容旧服务端)
+    const bool hasSeq = (fields.size() >= 18);
+    const int base = hasSeq ? 2 : 1;
+    if (fields.size() < base + 16) return false;
 
     bool ok = true;
 
-    out->ax  = fields[1].toDouble(&ok);  if (!ok) return false;
-    out->ay  = fields[2].toDouble(&ok);  if (!ok) return false;
-    out->az  = fields[3].toDouble(&ok);  if (!ok) return false;
-    out->acc = fields[4].toDouble(&ok);  if (!ok) return false;
+    if (hasSeq) {
+        out->sequence = fields[1].toUInt(&ok);
+        if (!ok) return false;
+        out->sequenceValid = true;
+    } else {
+        out->sequence = 0;
+        out->sequenceValid = false;
+    }
 
-    out->heartRate = fields[5].toInt(&ok);  if (!ok) return false;
-    out->spo2      = fields[6].toInt(&ok);  if (!ok) return false;
-    out->red       = fields[7].toInt(&ok);  if (!ok) return false;
-    out->ir        = fields[8].toInt(&ok);  if (!ok) return false;
+    out->ax  = fields[base + 0].toDouble(&ok);  if (!ok) return false;
+    out->ay  = fields[base + 1].toDouble(&ok);  if (!ok) return false;
+    out->az  = fields[base + 2].toDouble(&ok);  if (!ok) return false;
+    out->acc = fields[base + 3].toDouble(&ok);  if (!ok) return false;
 
-    out->pitch = (float)fields[9].toDouble(&ok);   if (!ok) return false;
-    out->roll  = (float)fields[10].toDouble(&ok);  if (!ok) return false;
-    out->yaw   = (float)fields[11].toDouble(&ok);  if (!ok) return false;
+    out->heartRate = fields[base + 4].toInt(&ok);  if (!ok) return false;
+    out->spo2      = fields[base + 5].toInt(&ok);  if (!ok) return false;
+    out->red       = fields[base + 6].toInt(&ok);  if (!ok) return false;
+    out->ir        = fields[base + 7].toInt(&ok);  if (!ok) return false;
+
+    out->pitch = (float)fields[base + 8].toDouble(&ok);   if (!ok) return false;
+    out->roll  = (float)fields[base + 9].toDouble(&ok);   if (!ok) return false;
+    out->yaw   = (float)fields[base + 10].toDouble(&ok);  if (!ok) return false;
 
     // 字符串字段
-    out->motionState   = fields[12];
-    out->ppgStatus     = fields[13];
-    out->contactStatus = fields[14];
-    out->alarmDesc     = fields[15];
+    out->motionState   = fields[base + 11];
+    out->ppgStatus     = fields[base + 12];
+    out->contactStatus = fields[base + 13];
+    out->alarmDesc     = fields[base + 14];
 
     // 根据 contact 设置 fingerDetected
     out->fingerDetected = (out->contactStatus == "OK");
@@ -127,7 +122,7 @@ bool parseMonFrame(const QString &frame, MonitorData *out)
     else                                 out->posture = out->motionState;
 
     // 时间
-    out->alarmTime = fields[16];
+    out->alarmTime = fields[base + 15];
 
     // 网络统计 (每条 $MON 计数一次)
     out->packetCount += 1;

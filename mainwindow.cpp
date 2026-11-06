@@ -890,6 +890,9 @@ void MainWindow::handleFrame(const QString &frame)
             updateMonitorData(data);
         }
     }
+    else if (frame.startsWith("$HBT")) {
+        // 心跳到达；超时检测与界面状态在阶段 3 接入
+    }
     else if (frame.startsWith("$ACK")) {
         addEventLog("ACK: " + frame);
     }

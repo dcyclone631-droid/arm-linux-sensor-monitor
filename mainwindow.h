@@ -57,6 +57,8 @@ struct MonitorData
     int minSpO2 = 0;
 
     // 网络
+    quint32 sequence = 0;
+    bool sequenceValid = false;
     int packetCount = 0;
     float dropRate = 0.0f;
 

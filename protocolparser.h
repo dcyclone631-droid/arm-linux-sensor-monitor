@@ -40,7 +40,8 @@ struct MonitorData;
 
 /**
  * @brief  解析 $MON 帧
- * @param  frame  完整帧，格式: $MON,ax,ay,az,acc,hr,spo2,red,ir,pitch,roll,yaw,motion,quality,contact,alarm,time#
+ * @param  frame  完整帧，格式: $MON,seq,ax,ay,az,acc,hr,spo2,red,ir,pitch,roll,yaw,motion,quality,contact,alarm,time#
+ *                同时兼容阶段 0 的 17 字段格式（无 seq）
  * @param  out    输出 MonitorData
  * @return 成功返回 true
  */

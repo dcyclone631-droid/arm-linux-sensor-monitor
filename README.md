@@ -8,7 +8,9 @@
 - ADXL345 三轴加速度、Roll/Pitch 计算
 - MAX30102 红光/红外采样与心率、血氧算法
 - TCP `$TYPE,...,#` 文本协议
-- Qt 客户端字节流拆包、`$DEV` / `$MON` / `$ACK` 解析与界面刷新
+- `$MON` 递增序号与 `$HBT` 心跳帧
+- 单调时钟绝对定时，支持 `--rate` / `--drop` / `--fragment` 故障注入
+- Qt 客户端字节流拆包、`$DEV` / `$MON` / `$ACK` 解析与界面刷新（兼容有/无 `seq`）
 - 四路实时曲线：PPG、心率趋势、三轴加速度、加速度模值
 
 ## 目录
@@ -31,8 +33,10 @@ monitor007/
 ### 服务端（Windows 模拟模式）
 
 ```bash
-gcc mini_sim_server.c -O2 -o mini_sim_server.exe -lws2_32 -lm
-./mini_sim_server.exe
+gcc mini_sim_server.c -O2 -o mini_sim_server.exe -lws2_32 -lwinmm -lm
+./mini_sim_server.exe --rate 200
+./mini_sim_server.exe --drop 10
+./mini_sim_server.exe --fragment
 ```
 
 ### 服务端（ARM Linux）
@@ -48,12 +52,20 @@ arm-linux-gcc mini_sim_server.c -O2 -o mini2440_server -lm
 
 ## 阶段 0 基线
 
-- 采样窗口：5.300 秒
-- `$MON` 帧数：26
-- 实测帧率：4.906 帧/秒（目标 5.000，偏差 -1.88%）
+- 采样窗口：19.9967 秒
+- `$MON` 帧数：98
+- 实测帧率：4.8508 帧/秒（目标 5.000，偏差 -2.98%）
 
 详细记录见 `logs/baseline-report.md`。
 
+## 阶段 1 验收
+
+```bash
+python tools/verify_stage1.py
+```
+
+覆盖稳定帧率、序号连续性、`--rate`、`--drop`、`--fragment` 与心跳帧。当前结果见 `logs/stage1-report.md`。
+
 ## 状态
 
-当前处于 `dev-v2` 工程质量改造阶段 0/1，协议以 `proto/protocol.md` 为准。功能与验收状态见 `PLAN-v2.md`。
+当前处于 `dev-v2` 工程质量改造阶段 1，协议以 `proto/protocol.md` 为准。功能与验收状态见 `PLAN-v2.md`。

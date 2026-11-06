@@ -28,7 +28,10 @@
 
 #ifdef _WIN32
     #include <winsock2.h>
+    #include <windows.h>
+    #include <mmsystem.h>
     #pragma comment(lib, "ws2_32.lib")
+    #pragma comment(lib, "winmm.lib")
     #define close closesocket
     /* Windows 无 select/poll 用于普通 fd，强制 SIM 模式 */
     #define FORCE_SIM_MODE 1
@@ -39,14 +42,22 @@
     #include <arpa/inet.h>
 #endif
 
-/* MSG_DONTWAIT 跨平台兼容: 某些嵌入式 Linux <sys/socket.h> 未定义 */
-#ifndef MSG_DONTWAIT
-#define MSG_DONTWAIT 0x40
-#endif
-
 #define PORT                    9000
-#define SEND_INTERVAL           200000          /* 200ms, 微秒 */
+#define DEFAULT_RATE_MS         200             /* 默认 5 帧/秒 */
+#define MIN_RATE_MS             10
+#define MAX_RATE_MS             5000
+#define HBT_INTERVAL_US         2000000LL       /* 心跳周期 2 秒 */
+#define FRAGMENT_DELAY_US       100000LL        /* 拆包片段间隔 100 ms */
 #define FRAME_BUF_SIZE          512
+
+typedef struct {
+    int fragment;       /* --fragment: 每帧拆成两次 send */
+    int drop_every;     /* --drop N: 每 N 帧丢 1 帧, 0=不丢 */
+    int rate_ms;        /* --rate R: 下发周期, 毫秒 */
+} sim_options_t;
+
+static sim_options_t g_opts = { 0, 0, DEFAULT_RATE_MS };
+static long long     g_start_us = 0;
 
 /* MAX30102 算法参数 */
 #define FS                      100
@@ -655,7 +666,98 @@ static void generate_real_data(monitor_data_t *out)
 }
 
 /* ================================================================
- *  7. 帧构建函数
+ *  7. 调度、发送与命令行工具
+ * ================================================================ */
+
+/* 返回单调时钟微秒数；系统时间跳变不会影响发送节拍。 */
+static long long monotonic_us(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER freq, count;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&count);
+    return (long long)((count.QuadPart * 1000000LL) / freq.QuadPart);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return (long long)time(NULL) * 1000000LL;
+    return (long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000LL;
+#endif
+}
+
+/* 睡到某个单调时钟绝对时刻，而不是每次固定睡一段。 */
+static void sleep_until_us(long long deadline_us)
+{
+#ifdef _WIN32
+    while (1) {
+        long long remain = deadline_us - monotonic_us();
+        if (remain <= 0)
+            break;
+        if (remain > 2000)
+            Sleep((DWORD)((remain - 1000) / 1000));
+        else
+            Sleep(0);
+    }
+#else
+    struct timespec deadline;
+    int rc;
+    deadline.tv_sec  = (time_t)(deadline_us / 1000000LL);
+    deadline.tv_nsec = (long)((deadline_us % 1000000LL) * 1000LL);
+    do {
+        rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL);
+    } while (rc == EINTR);
+#endif
+}
+
+static void sleep_for_us(long long duration_us)
+{
+    sleep_until_us(monotonic_us() + duration_us);
+}
+
+static int send_all(int fd, const char *data, int len)
+{
+    int sent = 0;
+    while (sent < len) {
+        int n = send(fd, data + sent, len - sent, 0);
+        if (n <= 0)
+            return -1;
+        sent += n;
+    }
+    return sent;
+}
+
+/* --fragment: 将一帧拆成两次 send，中间留 100ms，制造半帧到达。 */
+static int send_mon_frame(int fd, const char *frame, int len)
+{
+    int split;
+    if (!g_opts.fragment || len < 8)
+        return send_all(fd, frame, len);
+
+    split = len / 2;
+    if (send_all(fd, frame, split) < 0)
+        return -1;
+    sleep_for_us(FRAGMENT_DELAY_US);
+    if (send_all(fd, frame + split, len - split) < 0)
+        return -1;
+    return len;
+}
+
+static int parse_int_option(const char *text, int min_value, int max_value,
+                            int *out)
+{
+    char *end = NULL;
+    long value;
+    if (!text || !*text)
+        return -1;
+    value = strtol(text, &end, 10);
+    if (!end || *end != '\0' || value < min_value || value > max_value)
+        return -1;
+    *out = (int)value;
+    return 0;
+}
+
+/* ================================================================
+ *  8. 帧构建函数
  * ================================================================ */
 
 static int build_dev_frame(char *out, int outlen, int uptime_sec)
@@ -670,11 +772,13 @@ static int build_dev_frame(char *out, int outlen, int uptime_sec)
         mode_name, fw_ver, h, m, s);
 }
 
-static int build_mon_frame(char *out, int outlen, const monitor_data_t *d)
+static int build_mon_frame(char *out, int outlen, unsigned long seq,
+                           const monitor_data_t *d)
 {
     return snprintf(out, outlen,
-        "$MON,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,"
+        "$MON,%lu,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,"
         "%.1f,%.1f,%.1f,%s,%s,%s,%s,%s#",
+        seq,
         d->ax, d->ay, d->az, d->acc,
         d->hr, d->spo2, d->red, d->ir,
         d->pitch, d->roll, d->yaw,
@@ -688,13 +792,24 @@ static int build_ack_frame(char *out, int outlen, const char *cmd,
         "$ACK,%s,%s,%s#", cmd, result, message);
 }
 
+static int build_hbt_frame(char *out, int outlen, long uptime_sec)
+{
+    return snprintf(out, outlen, "$HBT,%ld#", uptime_sec);
+}
+
 /* ================================================================
  *  8. 工具函数
  * ================================================================ */
 
-static void print_usage(void)
+static void print_usage(const char *program)
 {
     printf("Multi-Sensor Server (SIM + REAL dual-mode)\n");
+    printf("Usage: %s [options]\n", program);
+    printf("  --rate R       send period in ms (default %d, range %d-%d)\n",
+           DEFAULT_RATE_MS, MIN_RATE_MS, MAX_RATE_MS);
+    printf("  --drop N       drop every N-th $MON frame\n");
+    printf("  --fragment     split each $MON frame into two TCP writes\n");
+    printf("  --help         show this help\n");
     printf("Listen on 0.0.0.0:%d\n", PORT);
     printf("Protocol: $TYPE,field1,field2,...#\n");
     printf("Ctrl+C to stop.\n");
@@ -703,6 +818,53 @@ static void print_usage(void)
     else
         printf("[MODE] SIM   — using simulated data\n");
     printf("\n");
+}
+
+/* 返回 0 表示继续运行，1 表示已打印帮助，-1 表示参数错误。 */
+static int parse_args(int argc, char **argv)
+{
+    int i;
+    for (i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        if (strcmp(arg, "--fragment") == 0) {
+            g_opts.fragment = 1;
+            continue;
+        }
+        if (strncmp(arg, "--drop", 6) == 0) {
+            const char *value = NULL;
+            if (arg[6] == '=')
+                value = arg + 7;
+            else if (arg[6] == '\0' && i + 1 < argc)
+                value = argv[++i];
+            if (parse_int_option(value, 2, 1000000, &g_opts.drop_every) != 0) {
+                fprintf(stderr, "invalid --drop value\n");
+                return -1;
+            }
+            continue;
+        }
+        if (strncmp(arg, "--rate", 6) == 0) {
+            const char *value = NULL;
+            if (arg[6] == '=')
+                value = arg + 7;
+            else if (arg[6] == '\0' && i + 1 < argc)
+                value = argv[++i];
+            if (parse_int_option(value, MIN_RATE_MS, MAX_RATE_MS,
+                                 &g_opts.rate_ms) != 0) {
+                fprintf(stderr, "invalid --rate value\n");
+                return -1;
+            }
+            continue;
+        }
+
+        fprintf(stderr, "unknown option: %s\n", arg);
+        return -1;
+    }
+    return 0;
 }
 
 /* 跨平台检查 socket 是否可读。timeout_us=0 表示只轮询、不阻塞。 */
@@ -727,14 +889,26 @@ static int socket_readable(int fd, long timeout_us)
  *  9. 主函数
  * ================================================================ */
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int arg_result;
 #ifdef _WIN32
     WSADATA wsaData;
     WSAStartup(MAKEWORD(2, 2), &wsaData);
+    timeBeginPeriod(1);
 #endif
 
+    arg_result = parse_args(argc, argv);
+    if (arg_result != 0) {
+#ifdef _WIN32
+        timeEndPeriod(1);
+        WSACleanup();
+#endif
+        return arg_result > 0 ? 0 : 1;
+    }
+
     srand((unsigned int)time(NULL));
+    g_start_us = monotonic_us();
 
     /* ---- 传感器初始化 & 模式检测 ---- */
     sensors_init();
@@ -774,7 +948,9 @@ int main(void)
         return 1;
     }
 
-    print_usage();
+    print_usage(argv[0]);
+    printf("[CFG] interval=%dms fragment=%s dropEvery=%d\n",
+           g_opts.rate_ms, g_opts.fragment ? "on" : "off", g_opts.drop_every);
     printf("[SERVER] listening on 0.0.0.0:%d ...\n", PORT);
 
     /* ---- 主循环: 一次接受一个客户端 ---- */
@@ -795,11 +971,14 @@ int main(void)
         char frame[FRAME_BUF_SIZE];
         int  uptime_sec = 1;
         int  len = build_dev_frame(frame, FRAME_BUF_SIZE, uptime_sec);
-        send(client_fd, frame, len, 0);
+        send_all(client_fd, frame, len);
         printf("[SEND] %s\n", frame);
 
+        unsigned long seq = 0;
         int tick = 0;
         int running = 1;
+        long long next_send_us = monotonic_us();
+        long long last_hbt_us  = monotonic_us();
         while (running) {
             /* ---- 非阻塞接收命令 ---- */
             char recv_buf[256];
@@ -816,25 +995,25 @@ int main(void)
                 if (strstr(recv_buf, "GET_DEV")) {
                     uptime_sec = (int)(time(NULL) - start_time) + 1;
                     len = build_dev_frame(frame, FRAME_BUF_SIZE, uptime_sec);
-                    send(client_fd, frame, len, 0);
+                    send_all(client_fd, frame, len);
                     printf("[SEND] %s\n", frame);
 
                     len = build_ack_frame(ack, FRAME_BUF_SIZE,
                                           "GET_DEV", "OK", "");
-                    send(client_fd, ack, len, 0);
+                    send_all(client_fd, ack, len);
                     printf("[SEND] %s\n", ack);
                 }
                 if (strstr(recv_buf, "START")) {
                     len = build_ack_frame(ack, FRAME_BUF_SIZE,
                                           "START", "OK", "STREAM ALWAYS ON");
-                    send(client_fd, ack, len, 0);
+                    send_all(client_fd, ack, len);
                     printf("[SEND] %s\n", ack);
                 }
                 if (strstr(recv_buf, "STOP")) {
                     /* 客户端请求停止数据流, 断开当前连接 */
                     len = build_ack_frame(ack, FRAME_BUF_SIZE,
                                           "STOP", "OK", "stream stopped");
-                    send(client_fd, ack, len, 0);
+                    send_all(client_fd, ack, len);
                     printf("[SEND] %s\n", ack);
                     printf("[SERVER] client requested STOP, closing.\n");
                     running = 0;
@@ -846,7 +1025,7 @@ int main(void)
                     len = build_ack_frame(ack, FRAME_BUF_SIZE,
                                           "MODE", mode_str,
                                           g_mode ? "hardware sensors" : "simulation");
-                    send(client_fd, ack, len, 0);
+                    send_all(client_fd, ack, len);
                     printf("[SEND] %s\n", ack);
                 }
             } else if (readable < 0 || (readable > 0 && n == 0)) {
@@ -865,22 +1044,48 @@ int main(void)
                 generate_sim_data(&data, tick);
             }
 
-            len = build_mon_frame(frame, FRAME_BUF_SIZE, &data);
-            int sent = send(client_fd, frame, len, 0);
-            if (sent <= 0) {
-                printf("[SERVER] send failed, client gone.\n");
-                running = 0;
-                break;
+            len = build_mon_frame(frame, FRAME_BUF_SIZE, seq, &data);
+            {
+                int should_drop = (g_opts.drop_every > 0 &&
+                                   seq > 0 &&
+                                   (seq % (unsigned long)g_opts.drop_every) == 0);
+                if (!should_drop) {
+                    int sent = send_mon_frame(client_fd, frame, len);
+                    if (sent < 0) {
+                        printf("[SERVER] send failed, client gone.\n");
+                        running = 0;
+                        break;
+                    }
+                } else {
+                    printf("[FAULT] dropped $MON seq=%lu\n", seq);
+                }
             }
 
-            if (tick % 25 == 0) {  /* 每 5 秒打印一次 */
-                printf("[SEND] tick=%d mode=%s HR=%d SpO2=%d Contact=%s\n",
-                       tick, g_mode ? "REAL" : "SIM",
+            if (tick % 25 == 0) {  /* 每 25 帧打印一次 */
+                printf("[SEND] tick=%d seq=%lu mode=%s HR=%d SpO2=%d Contact=%s\n",
+                       tick, seq, g_mode ? "REAL" : "SIM",
                        data.hr, data.spo2, data.contact);
             }
 
             tick++;
-            usleep(SEND_INTERVAL);
+            seq++;
+
+            /* ---- 心跳帧独立发送，不参与丢帧/拆包注入 ---- */
+            {
+                long long now_us = monotonic_us();
+                if (now_us - last_hbt_us >= HBT_INTERVAL_US) {
+                    char hbt[64];
+                    long uptime = (long)((now_us - g_start_us) / 1000000LL);
+                    len = build_hbt_frame(hbt, sizeof(hbt), uptime);
+                    send_all(client_fd, hbt, len);
+                    printf("[SEND] %s\n", hbt);
+                    last_hbt_us = now_us;
+                }
+            }
+
+            /* 固定截止时间，不使用“发完再睡 200ms”的相对等待。 */
+            next_send_us += (long long)g_opts.rate_ms * 1000LL;
+            sleep_until_us(next_send_us);
         }
 
         close(client_fd);
