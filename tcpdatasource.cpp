@@ -48,6 +48,13 @@ void TcpDataSource::disconnectSource()
     }
 }
 
+void TcpDataSource::abortSource()
+{
+    if (m_socket->state() != QAbstractSocket::UnconnectedState) {
+        m_socket->abort();
+    }
+}
+
 void TcpDataSource::sendCommand(const QString &cmd)
 {
     if (!isConnected()) return;

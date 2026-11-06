@@ -12,7 +12,10 @@
 - `$MON` 递增序号与 `$HBT` 心跳帧
 - 单调时钟绝对定时，支持 `--rate` / `--drop` / `--fragment` 故障注入
 - 命令缓冲区支持 TCP 粘包、拆包；SIGINT / SIGTERM / Ctrl+Break 优雅退出
-- Qt 客户端字节流拆包、`$DEV` / `$MON` / `$ACK` 解析与界面刷新（兼容有/无 `seq`）
+- Qt 客户端可配置 IP/端口，断线 3 秒自动重连
+- 6 秒无任何完整帧时判定心跳超时，主动断链并进入重连流程
+- 基于 `seq` 统计丢帧数与丢帧率，跳号写入事件日志
+- Qt 客户端字节流拆包、`$DEV` / `$MON` / `$ACK` / `$HBT` 解析与界面刷新（兼容有/无 `seq`）
 - 四路实时曲线：PPG、心率趋势、三轴加速度、加速度模值
 
 ## 目录
@@ -26,7 +29,8 @@ monitor007/
 ├── chartwidget.*           # 实时曲线控件
 ├── driver_demo_2440/       # ADXL345 / MAX30102 内核模块示例
 ├── proto/protocol.md       # 三端共享协议
-├── tools/                  # 阶段验收脚本
+├── tests/client/           # Qt 集成测试（重连/心跳/丢帧）
+├── tools/                  # 服务端阶段验收脚本
 ├── logs/                   # 基线数据与验收记录
 └── PLAN-v2.md              # 工程质量改造清单
 ```
@@ -52,7 +56,19 @@ arm-linux-gcc mini_sim_server.c -O2 -o mini2440_server -lm -pthread
 
 ### Qt 客户端
 
-使用 Qt 5.12 的 Desktop MinGW Kit 打开 `monitor007.pro`，构建并运行。默认连接地址见 `mainwindow.cpp`。
+使用 Qt 5.12 的 Desktop MinGW Kit 打开 `monitor007.pro`，构建并运行。界面顶部可编辑服务器 IP 与端口，默认 `127.0.0.1:9000`；连接成功后输入框锁定，用户主动断开后恢复编辑。
+
+### Qt 集成测试
+
+```bash
+mkdir build-tests
+cd build-tests
+qmake ../tests/client/stage3_client.pro CONFIG+=release CONFIG+=console
+mingw32-make -j4
+./release/tst_stage3_client.exe
+```
+
+测试使用本机 `QTcpServer` 模拟服务端，验证断线重连、6 秒心跳判死和 `seq` 丢帧统计。
 
 ## 阶段 0 基线
 
@@ -78,6 +94,16 @@ python tools/verify_stage2.py
 
 覆盖 SIM/AUTO/HW 数据源选择、命令粘包/拆包、STOP 响应与信号优雅退出，并回归阶段 1 全部协议测试。当前结果见 `logs/stage2-report.md`。
 
+## 阶段 3 验收
+
+Qt 集成测试覆盖：
+
+- 服务器主动断开后 3 秒自动重连
+- 连接保持但静默 6 秒后主动断链并重连
+- `seq 0 → 1 → 4` 时统计丢失 2 帧、丢帧率 40.0%
+
+当前结果见 `logs/stage3-report.md`，原始测试日志见 `logs/stage3-qt-test.txt`。
+
 ## 状态
 
-当前处于 `dev-v2` 工程质量改造阶段 2，协议以 `proto/protocol.md` 为准。功能与验收状态见 `PLAN-v2.md`。
+当前处于 `dev-v2` 工程质量改造阶段 3，协议以 `proto/protocol.md` 为准。功能与验收状态见 `PLAN-v2.md`。

@@ -1,0 +1,10 @@
+********* Start testing of Stage3ClientTest *********
+Config: Using QtTest library 5.12.9, Qt 5.12.9 (x86_64-little_endian-llp64 shared (dynamic) release build; by GCC 7.3.0)
+PASS   : Stage3ClientTest::initTestCase()
+QINFO  : Stage3ClientTest::reconnectHeartbeatAndDropStats() drop_stats= 2 ֡ / 40.0%
+QINFO  : Stage3ClientTest::reconnectHeartbeatAndDropStats() reconnect_ms= 3049
+QINFO  : Stage3ClientTest::reconnectHeartbeatAndDropStats() heartbeat_recovery_ms= 9084
+PASS   : Stage3ClientTest::reconnectHeartbeatAndDropStats()
+PASS   : Stage3ClientTest::cleanupTestCase()
+Totals: 3 passed, 0 failed, 0 skipped, 0 blacklisted, 12847ms
+********* Finished testing of Stage3ClientTest *********

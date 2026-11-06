@@ -10,6 +10,8 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QTextEdit>
+#include <QLineEdit>
+#include <QIntValidator>
 #include <QTimer>
 #include <QDateTime>
 #include <QTime>
@@ -201,13 +203,49 @@ MainWindow::MainWindow(QWidget *parent)
 
     topLayout->addStretch();
 
+    // 服务器地址与端口（可编辑，默认连接本机模拟器）
+    QLabel *endpointLabel = new QLabel("服务器", topBar);
+    endpointLabel->setStyleSheet("font-size: 12px; color: #5a7a9a;");
+    topLayout->addWidget(endpointLabel);
+
+    m_hostEdit = new QLineEdit("127.0.0.1", topBar);
+    m_hostEdit->setObjectName("hostEdit");
+    m_hostEdit->setFixedWidth(132);
+    m_hostEdit->setPlaceholderText("IP 或主机名");
+    m_hostEdit->setStyleSheet(
+        "QLineEdit { background-color: #081126; color: #d8e6ff;"
+        " border: 1px solid #1a2a4a; border-radius: 3px;"
+        " padding: 5px 7px; font-size: 12px; }"
+        "QLineEdit:focus { border-color: #00e5ff; }"
+    );
+    topLayout->addWidget(m_hostEdit);
+
+    QLabel *portLabel = new QLabel("端口", topBar);
+    portLabel->setStyleSheet("font-size: 12px; color: #5a7a9a;");
+    topLayout->addWidget(portLabel);
+
+    m_portEdit = new QLineEdit("9000", topBar);
+    m_portEdit->setObjectName("portEdit");
+    m_portEdit->setFixedWidth(62);
+    m_portEdit->setValidator(new QIntValidator(1, 65535, m_portEdit));
+    m_portEdit->setAlignment(Qt::AlignCenter);
+    m_portEdit->setStyleSheet(
+        "QLineEdit { background-color: #081126; color: #d8e6ff;"
+        " border: 1px solid #1a2a4a; border-radius: 3px;"
+        " padding: 5px 7px; font-size: 12px; }"
+        "QLineEdit:focus { border-color: #00e5ff; }"
+    );
+    topLayout->addWidget(m_portEdit);
+
     // 连接状态
     m_statusLabel = new QLabel("● 未连接", topBar);
+    m_statusLabel->setObjectName("statusLabel");
     m_statusLabel->setStyleSheet("color: #ff4444; font-size: 13px;");
     topLayout->addWidget(m_statusLabel);
 
     // 连接按钮
     m_btnConnect = new QPushButton("连接", topBar);
+    m_btnConnect->setObjectName("connectButton");
     m_btnConnect->setStyleSheet(
         "QPushButton {"
         "   background-color: #22c55e; color: #ffffff;"
@@ -220,6 +258,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     // 断开按钮
     m_btnDisconnect = new QPushButton("断开", topBar);
+    m_btnDisconnect->setObjectName("disconnectButton");
     m_btnDisconnect->setEnabled(false);
     m_btnDisconnect->setStyleSheet(
         "QPushButton {"
@@ -606,8 +645,10 @@ MainWindow::MainWindow(QWidget *parent)
     addBottomItem("当前状态:", "正常");
     addSeparator();
     m_packetCountLabel = addBottomItem("包数量:", "0");
+    m_packetCountLabel->setObjectName("packetCountLabel");
     addSeparator();
-    m_dropRateLabel = addBottomItem("丢包率:", "0%");
+    m_dropRateLabel = addBottomItem("丢包:", "0 帧 / 0.0%");
+    m_dropRateLabel->setObjectName("dropStatsLabel");
     addSeparator();
 
     // 运行时长
@@ -678,8 +719,58 @@ MainWindow::MainWindow(QWidget *parent)
     m_tcp    = new TcpDataSource(this);
     m_parser = new ProtocolParser();
 
-    // 设置服务器地址: 虚拟机 IP
-    m_tcp->setHost("10.130.109.113", 9000);
+    bool portOk = false;
+    int  initialPort = m_portEdit->text().toInt(&portOk);
+    if (!portOk)
+        initialPort = 9000;
+    m_tcp->setHost(m_hostEdit->text().trimmed(), initialPort);
+
+    // 3 秒自动重连定时器（单次触发，失败后由错误回调重新布防）
+    m_reconnectTimer = new QTimer(this);
+    m_reconnectTimer->setSingleShot(true);
+    m_reconnectTimer->setInterval(3000);
+    connect(m_reconnectTimer, &QTimer::timeout, this, [this]() {
+        if (!m_autoReconnectEnabled || m_tcp->isConnected())
+            return;
+
+        bool ok = false;
+        int port = m_portEdit->text().toInt(&ok);
+        const QString host = m_hostEdit->text().trimmed();
+        if (host.isEmpty() || !ok)
+            return;
+
+        m_tcp->setHost(host, port);
+        updateConnectionState(false,
+            QString("正在自动重连（第 %1 次）").arg(m_reconnectAttempt));
+        addEventLog(QString("正在自动重连 %1:%2（第 %3 次）")
+                    .arg(host).arg(port).arg(m_reconnectAttempt));
+        m_btnConnect->setEnabled(false);
+        m_btnDisconnect->setEnabled(true);
+        setEndpointEditable(false);
+        m_tcp->connectSource();
+    });
+
+    // 心跳看门狗：每 2 秒检查一次，连续 6 秒没有任何完整帧则主动断链
+    m_heartbeatTimer = new QTimer(this);
+    m_heartbeatTimer->setInterval(2000);
+    connect(m_heartbeatTimer, &QTimer::timeout, this, [this]() {
+        if (!m_tcp->isConnected() || !m_lastFrameTimer.isValid())
+            return;
+        if (m_lastFrameTimer.elapsed() < 6000)
+            return;
+
+        m_heartbeatTimer->stop();
+        addEventLog("链路超时：6 秒未收到任何完整帧，主动断开");
+        updateConnectionState(false, "心跳超时");
+        m_autoReconnectEnabled = true;
+        m_tcp->abortSource();
+        m_parser->reset();
+        clearMonitorValues();
+        m_btnConnect->setEnabled(true);
+        m_btnDisconnect->setEnabled(false);
+        setEndpointEditable(true);
+        scheduleReconnect("心跳超时");
+    });
 
     // 连接按钮 → 连接服务器
     connect(m_btnConnect, &QPushButton::clicked,
@@ -691,6 +782,13 @@ MainWindow::MainWindow(QWidget *parent)
 
     // TCP 连接成功 → 发送命令
     connect(m_tcp, &TcpDataSource::connected, this, [this]() {
+        m_reconnectTimer->stop();
+        m_reconnectAttempt = 0;
+        m_lastFrameTimer.start();
+        m_heartbeatTimer->start(2000);
+        m_parser->reset();
+        resetNetworkStats();
+
         updateConnectionState(true, "connecting...");
         addEventLog("TCP 连接成功: " + m_tcp->host() + ":" + QString::number(m_tcp->port()));
 
@@ -698,13 +796,16 @@ MainWindow::MainWindow(QWidget *parent)
         m_tcp->sendCommand("$CMD,GET_DEV#");
         m_tcp->sendCommand("$CMD,START#");
 
-        // 更新按钮状态
+        // 更新按钮与输入状态
         m_btnConnect->setEnabled(false);
         m_btnDisconnect->setEnabled(true);
+        setEndpointEditable(false);
     });
 
     // TCP 断开
     connect(m_tcp, &TcpDataSource::disconnected, this, [this]() {
+        m_heartbeatTimer->stop();
+        m_lastFrameTimer.invalidate();
         updateConnectionState(false, "已断开");
         addEventLog("TCP 连接已断开");
         clearMonitorValues();
@@ -712,15 +813,21 @@ MainWindow::MainWindow(QWidget *parent)
         m_parser->reset();
         m_btnConnect->setEnabled(true);
         m_btnDisconnect->setEnabled(false);
+        setEndpointEditable(true);
+        scheduleReconnect("TCP 连接已断开");
     });
 
     // TCP 错误
     connect(m_tcp, &TcpDataSource::errorOccurred, this, [this](const QString &msg) {
+        m_heartbeatTimer->stop();
+        m_lastFrameTimer.invalidate();
         addEventLog("TCP 错误: " + msg);
-        updateConnectionState(false, "错误");
+        updateConnectionState(false, "连接错误");
         m_parser->reset();
         m_btnConnect->setEnabled(true);
         m_btnDisconnect->setEnabled(false);
+        setEndpointEditable(true);
+        scheduleReconnect("TCP 错误");
     });
 
     // TCP 收到原始数据 → 解析协议帧
@@ -733,17 +840,94 @@ MainWindow::MainWindow(QWidget *parent)
 
     // 启动定时器后写一条初始化日志
     addEventLog("系统初始化完成，等待连接服务器...");
-    addEventLog("目标服务器: 10.130.109.113:9000");
+    addEventLog("目标服务器: " + m_hostEdit->text() + ":" + m_portEdit->text());
 }
 
 MainWindow::~MainWindow()
 {
+    m_autoReconnectEnabled = false;
+    if (m_reconnectTimer)
+        m_reconnectTimer->stop();
+    if (m_heartbeatTimer)
+        m_heartbeatTimer->stop();
     m_timer->stop();
     if (m_tcp) {
         m_tcp->disconnectSource();
     }
     delete m_parser;
     delete ui;
+}
+
+void MainWindow::setEndpointEditable(bool editable)
+{
+    if (m_hostEdit)
+        m_hostEdit->setEnabled(editable);
+    if (m_portEdit)
+        m_portEdit->setEnabled(editable);
+}
+
+void MainWindow::resetNetworkStats()
+{
+    m_hasLastSeq = false;
+    m_lastSeq = 0;
+    m_receivedFrames = 0;
+    m_droppedFrames = 0;
+    if (m_packetCountLabel)
+        m_packetCountLabel->setText("0");
+    if (m_dropRateLabel)
+        m_dropRateLabel->setText("0 帧 / 0.0%");
+}
+
+void MainWindow::scheduleReconnect(const QString &reason)
+{
+    if (!m_autoReconnectEnabled || m_tcp->isConnected())
+        return;
+    if (m_reconnectTimer->isActive())
+        return;
+
+    m_reconnectAttempt++;
+    updateConnectionState(false,
+        QString("3 秒后重连（第 %1 次）").arg(m_reconnectAttempt));
+    addEventLog(QString("%1，3 秒后自动重连（第 %2 次）")
+                .arg(reason).arg(m_reconnectAttempt));
+    m_reconnectTimer->start();
+}
+
+void MainWindow::updateSequenceStats(MonitorData &data)
+{
+    if (data.sequenceValid) {
+        if (m_hasLastSeq && data.sequence < m_lastSeq) {
+            addEventLog(QString("检测到序号回退（%1 → %2），重置丢帧统计")
+                        .arg(m_lastSeq).arg(data.sequence));
+            m_receivedFrames = 0;
+            m_droppedFrames = 0;
+            m_hasLastSeq = false;
+        }
+
+        if (m_hasLastSeq && data.sequence > m_lastSeq + 1) {
+            quint32 lost = data.sequence - m_lastSeq - 1;
+            m_droppedFrames += lost;
+            addEventLog(QString("检测到跳号：seq %1 → %2，丢失 %3 帧")
+                        .arg(m_lastSeq).arg(data.sequence).arg(lost));
+        }
+
+        m_lastSeq = data.sequence;
+        m_hasLastSeq = true;
+    }
+
+    m_receivedFrames++;
+    const quint64 total = m_receivedFrames + m_droppedFrames;
+    const double lossRate = total > 0
+        ? (100.0 * static_cast<double>(m_droppedFrames) / static_cast<double>(total))
+        : 0.0;
+
+    data.packetCount = static_cast<int>(m_receivedFrames);
+    data.dropRate = static_cast<float>(lossRate);
+
+    m_packetCountLabel->setText(QString::number(m_receivedFrames));
+    m_dropRateLabel->setText(QString("%1 帧 / %2%")
+        .arg(m_droppedFrames)
+        .arg(lossRate, 0, 'f', 1));
 }
 
 // ==================== 数据刷新接口 ====================
@@ -797,10 +981,6 @@ void MainWindow::updateMonitorData(const MonitorData &data)
     m_avgSpO2Label->setText(QString::number(data.avgSpO2) + " %");
     m_minSpO2Label->setText(QString::number(data.minSpO2) + " %");
 
-    // ---- 网络 ----
-    m_packetCountLabel->setText(QString::number(data.packetCount));
-    m_dropRateLabel->setText(QString::number(data.dropRate, 'f', 1) + "%");
-
     // ---- 告警与系统 ----
     m_alarmStatusLabel->setText(data.currentStatus);
     m_alarmLevelLabel->setText(data.alarmLevel);
@@ -837,8 +1017,16 @@ void MainWindow::addEventLog(const QString &message)
 
 void MainWindow::clearMonitorValues()
 {
+    // 清空生命体征与图表，但保留网络统计，便于断线后继续查看故障数据。
+    const QString packetText = m_packetCountLabel->text();
+    const QString dropText = m_dropRateLabel->text();
+
     MonitorData defaults;
     updateMonitorData(defaults);
+
+    m_packetCountLabel->setText(packetText);
+    m_dropRateLabel->setText(dropText);
+
     // 重置被 updateMonitorData 中的 fingerDetected 分支覆盖的样式
     m_hrHintLabel->setStyleSheet("font-size: 10px; color: #3a5a7a; border: none;");
     m_spo2HintLabel->setStyleSheet("font-size: 10px; color: #3a5a7a; border: none;");
@@ -846,13 +1034,15 @@ void MainWindow::clearMonitorValues()
     m_signalContactLabel->setStyleSheet("font-size: 12px; color: #5a7a9a; border: none;");
     m_signalInterfLabel->setStyleSheet("font-size: 12px; color: #eab308; border: none;");
     m_prevContact.clear();
-    m_globalPacketCount = 0;
 }
 
 // ==================== TCP 对接方法 ====================
 
 void MainWindow::handleFrame(const QString &frame)
 {
+    // 任何完整帧都代表链路仍然活跃（MON / DEV / HBT / ACK）。
+    m_lastFrameTimer.restart();
+
     if (frame.startsWith("$DEV")) {
         QString deviceName;
         int     rate = 0;
@@ -863,10 +1053,8 @@ void MainWindow::handleFrame(const QString &frame)
     }
     else if (frame.startsWith("$MON")) {
         MonitorData data;
-        // 保留 packetCount 全局计数
-        data.packetCount = m_globalPacketCount;
         if (parseMonFrame(frame, &data)) {
-            m_globalPacketCount = data.packetCount;
+            updateSequenceStats(data);
 
             // ---- contact 变化检测 ----
             if (data.contactStatus != m_prevContact) {
@@ -908,16 +1096,47 @@ void MainWindow::onConnectClicked()
         addEventLog("已经处于连接状态");
         return;
     }
-    addEventLog("正在连接 " + m_tcp->host() + ":" + QString::number(m_tcp->port()) + " ...");
+
+    const QString host = m_hostEdit->text().trimmed();
+    bool ok = false;
+    const int port = m_portEdit->text().toInt(&ok);
+    if (host.isEmpty() || !ok || port < 1 || port > 65535) {
+        addEventLog("连接参数无效，请检查 IP 和端口");
+        return;
+    }
+
+    m_autoReconnectEnabled = true;
+    m_reconnectAttempt = 0;
+    m_reconnectTimer->stop();
+    m_tcp->setHost(host, port);
+    m_parser->reset();
+
+    clearMonitorValues();
+    resetNetworkStats();
+
+    addEventLog("正在连接 " + host + ":" + QString::number(port) + " ...");
+    updateConnectionState(false, "正在连接...");
+    m_btnConnect->setEnabled(false);
+    m_btnDisconnect->setEnabled(true);
+    setEndpointEditable(false);
     m_tcp->connectSource();
 }
 
 void MainWindow::onDisconnectClicked()
 {
+    m_autoReconnectEnabled = false;
+    m_reconnectTimer->stop();
+    m_heartbeatTimer->stop();
+
     if (!m_tcp->isConnected()) {
-        addEventLog("当前未连接");
+        addEventLog("已取消自动重连");
+        updateConnectionState(false, "已断开");
+        m_btnConnect->setEnabled(true);
+        m_btnDisconnect->setEnabled(false);
+        setEndpointEditable(true);
         return;
     }
+
     addEventLog("正在断开连接...");
     m_tcp->disconnectSource();
 }

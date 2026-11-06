@@ -20,6 +20,7 @@ public:
     void setHost(const QString &ip, int port);
     void connectSource();
     void disconnectSource();
+    void abortSource();
     void sendCommand(const QString &cmd);
     bool isConnected() const;
 

@@ -14,6 +14,7 @@ class QTimer;
 class QFrame;
 class QTextEdit;
 class QPushButton;
+class QLineEdit;
 class TcpDataSource;
 class ProtocolParser;
 class ChartWidget;
@@ -94,6 +95,11 @@ private:
     QFrame *createSpo2Card(QWidget *parent);
     QFrame *createSignalQualityCard(QWidget *parent);
 
+    void resetNetworkStats();
+    void scheduleReconnect(const QString &reason);
+    void updateSequenceStats(MonitorData &data);
+    void setEndpointEditable(bool editable);
+
     Ui::MainWindow *ui;
 
     // 顶部栏
@@ -147,15 +153,27 @@ private:
     // 协议解析器
     ProtocolParser *m_parser = nullptr;
 
-    // 顶部按钮
+    // 顶部连接参数与按钮
+    QLineEdit   *m_hostEdit      = nullptr;
+    QLineEdit   *m_portEdit      = nullptr;
     QPushButton *m_btnConnect    = nullptr;
     QPushButton *m_btnDisconnect = nullptr;
+
+    // 自动重连与心跳看门狗
+    QTimer *m_reconnectTimer = nullptr;
+    QTimer *m_heartbeatTimer = nullptr;
+    QElapsedTimer m_lastFrameTimer;
+    bool m_autoReconnectEnabled = false;
+    int  m_reconnectAttempt = 0;
 
     // 上一帧接触状态 (防重复日志)
     QString m_prevContact;
 
-    // 包计数 (全局)
-    int m_globalPacketCount = 0;
+    // 基于 seq 的丢帧统计
+    bool m_hasLastSeq = false;
+    quint32 m_lastSeq = 0;
+    quint64 m_receivedFrames = 0;
+    quint64 m_droppedFrames = 0;
 
     // ---- 图表控件 ----
     ChartWidget *m_ppgChart     = nullptr;  // PPG波形
