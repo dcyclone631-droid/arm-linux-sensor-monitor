@@ -1,6 +1,6 @@
-# monitor007
+# mini2440 多传感器监测系统（monitor007）
 
-基于 ARM Linux、Mini2440 与 Qt Widgets 的多模态传感器监测项目。服务端读取 ADXL345 / MAX30102，通过 TCP 文本协议向 Qt 客户端推送心率、血氧、PPG、加速度与姿态数据；无硬件时使用模拟数据。
+基于 ARM Linux + Qt Widgets 的嵌入式数据采集链路：C 服务端读取 ADXL345 / MAX30102，经自定义 `$MON` 文本协议推送到 Qt 客户端；无硬件时自动回退模拟数据。
 
 ## 架构
 
