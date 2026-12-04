@@ -1,5 +1,7 @@
 # mini2440 多传感器监测系统（monitor007）
 
+[![ci](https://github.com/dcyclone631-droid/arm-linux-sensor-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/dcyclone631-droid/arm-linux-sensor-monitor/actions/workflows/ci.yml)
+
 基于 ARM Linux + Qt Widgets 的嵌入式数据采集链路：C 服务端读取 ADXL345 / MAX30102，经自定义 `$MON` 文本协议推送到 Qt 客户端；无硬件时自动回退模拟数据。
 
 ## 架构
