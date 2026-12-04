@@ -143,10 +143,3 @@ python tools/final_acceptance.py --soak-seconds 7200
 
 该命令同时覆盖 600 秒半帧门槛和 7200 秒内存门槛；未跑满前不应宣称“八项全部通过”。
 
-## 面试素材
-
-[docs/interview-cards.md](docs/interview-cards.md) 记录文本协议、绝对定时、环形缓冲、心跳和粘包处理的 30 秒讲法，数据均对应本仓库验收记录。
-
-## 状态
-
-当前处于 `dev-v2` 阶段 4 发布候选：协议 v2 已冻结，七项验收完整通过，仅剩 7200 秒内存长稳门槛。正式长稳跑满后再合并 `main`。功能和验收状态见 `PLAN-v2.md`。
