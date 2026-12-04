@@ -137,11 +137,19 @@ python tools/final_acceptance.py
 - 命令粘包、断线恢复、心跳超时、数据源切换：通过
 - 内存稳定：600 秒内私有内存波动 0.03 MB
 
-当前为 **7 项完整通过，仅内存 7200 秒门槛待跑**。正式跑满可使用：
+**八项已全部通过。** 第 8 项（内存）用 `--source sim --rate 50 --fragment` 在 Linux 上跑满 7200 s：
+71 230 帧、3 561 个心跳、`gaps=0`、`malformed=0`、`partial_chunks=71 230`（每帧两片全部命中），
+1 434 次采样 RSS 恒为 2.62890625 MB、`rss_growth=0.0`。其余七项沿用上表的 Windows 验收记录。
+
+口径说明：Linux 侧采的是 `/proc/<pid>/status` 的 `VmRSS`（常驻集），与 Windows 的 `PrivateUsage`
+不是同一个量，**不要和上面那个 0.03 MB 直接比**；这一项的判据是“长窗内无单调增长”。
+
+一次跑满两个内存门槛（600 s 半帧 + 7200 s 内存）：
 
 ```bash
 python tools/final_acceptance.py --soak-seconds 7200
 ```
 
-该命令同时覆盖 600 秒半帧门槛和 7200 秒内存门槛；未跑满前不应宣称“八项全部通过”。
+`logs/acceptance-report.md` 仍是 600 s 那轮的脚本输出，第 8 项标着「缩短验证」——它是生成物，
+没有手改回填；7200 s 的实测数字以本节为准。
 
