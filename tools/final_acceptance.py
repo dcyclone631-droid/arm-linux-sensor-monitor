@@ -5,8 +5,8 @@ Runs the stage-1/stage-2 protocol suites, the Qt resilience test, a
 --drop 50 check, and a fragment/memory soak. Long-duration gates are
 reported as scaled when the configured soak is shorter than the target.
 
-    python tools/final_acceptance.py
-    python tools/final_acceptance.py --soak-seconds 600
+    python tools/final_acceptance.py                    # 默认 --soak-seconds 180, 只做快速回归
+    python tools/final_acceptance.py --soak-seconds 7200  # 完整长稳(同时覆盖 600 s 半帧门槛)
 """
 
 from __future__ import annotations
