@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+    branches: [main, dev-v2]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 编译服务端
+        run: |
+          gcc --version | head -1
+          gcc mini_sim_server.c -O2 -o mini_sim_server.exe -lm -pthread
+          ls -l mini_sim_server.exe
+
+      - name: 阶段 1 验收（帧率 / 序号 / --rate / --drop / --fragment / 心跳）
+        run: python3 tools/verify_stage1.py
+
+      - name: 阶段 2 验收（数据源切换 / 粘包拆包 / STOP / 优雅退出）
+        run: python3 tools/verify_stage2.py
+
+      - name: 失败时打印服务端日志
+        if: failure()
+        run: |
+          ls -l
+          for f in *.log; do echo "=== $f ==="; tail -50 "$f"; done 2>/dev/null || true
