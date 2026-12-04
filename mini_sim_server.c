@@ -30,6 +30,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdatomic.h>          /* 采集线程运行标志用原子量，避免 volatile 数据竞争 */
 #include <sys/types.h>          /* ssize_t, 兼容老 Linux */
 
 #ifdef _WIN32
@@ -60,6 +61,7 @@
 #define FRAME_BUF_SIZE          512
 #define CMD_BUF_SIZE            1024
 #define RING_CAPACITY           256
+#define RING_WAIT_MS            100             /* 条件变量最长睡眠, 保证停止请求 100 ms 内可见 */
 
 typedef enum {
     SOURCE_AUTO = 0,
@@ -389,9 +391,31 @@ static void maxim_heart_rate_and_oxygen_saturation(
 /* ================================================================
  *  4. 全局状态 — 模式 & 传感器文件描述符
  * ================================================================ */
-static int g_mode      = 0;    /* 0 = SIM, 1 = REAL */
+static int g_mode      = 0;    /* 0 = SIM, 1 = REAL(至少一个传感器在线) */
 static int fd_adxl345  = -1;
 static int fd_max30102 = -1;
+
+/* 传感器在线/新鲜度: 两个传感器独立判断, 单个故障不影响另一个 */
+static int       g_adxl_online     = 0;
+static int       g_max_online      = 0;
+static int       g_adxl_stale      = 0;
+static int       g_max_stale       = 0;
+static long long g_adxl_last_ok_us = 0;
+static long long g_max_last_ok_us  = 0;
+
+#define ADXL_STALE_US   (1LL * 1000000)     /* 1 s 没有新样本 → ADXL345 判失效 */
+#define MAX_STALE_US    (2LL * 1000000)     /* 2 s 没有新样本 → MAX30102 判失效 */
+
+/* PPG 输入速率统计 (每 5 s 打印一次, 用于核对算法采样率) */
+static int       g_ppg_fs          = FS;    /* --fs: 实际喂给算法的采样率, 默认按 FS */
+static unsigned long g_ppg_samples = 0;
+static unsigned long g_ppg_rate_cnt = 0;
+static long long g_ppg_rate_start_us = 0;
+static double    g_ppg_rate_hz     = 0.0;
+static int       g_fs_explicit     = 0;    /* 用户显式给了 --fs 就不再自动对齐 */
+static int       g_fs_auto_aligned = 0;
+
+static long long monotonic_us(void);   /* 定义在后面, 这里先声明 */
 
 /* PPG 环形缓冲 (真实模式用) */
 static int g_ppg_buf_idx   = 0;    /* 写入位置 */
@@ -443,7 +467,7 @@ static int max30102_read_sample_nb(int fd, unsigned int *red, unsigned int *ir)
     FD_ZERO(&fds);
     FD_SET(fd, &fds);
     tv.tv_sec  = 0;
-    tv.tv_usec = 50000;     /* 最多等 50ms */
+    tv.tv_usec = 5000;      /* 最多等 5ms: 超过 20ms 采集周期会把节拍拖偏 */
 
     int ret = select(fd + 1, &fds, NULL, NULL, &tv);
     if (ret <= 0)
@@ -464,26 +488,28 @@ static int max30102_read_sample_nb(int fd, unsigned int *red, unsigned int *ir)
     return 0;
 }
 
-/* ---- 传感器初始化 & 模式检测 ---- */
+/* ---- 传感器初始化 & 模式检测 ----
+ * 两个传感器独立打开: 只坏一个时另一个仍按真实数据工作,
+ * 不能因为 MAX30102 打不开就把已经打开的 ADXL345 也关掉退回全模拟。 */
 static int sensors_init(void)
 {
     fd_adxl345 = open("/dev/adxl345", O_RDWR);
-    if (fd_adxl345 < 0) {
-        printf("[SENSOR] /dev/adxl345 not found → SIM mode\n");
-        return 0;
-    }
+    g_adxl_online = (fd_adxl345 >= 0);
+    if (!g_adxl_online)
+        printf("[SENSOR] /dev/adxl345 not available (acc will be marked invalid)\n");
 
     fd_max30102 = open("/dev/max30102", O_RDWR);
-    if (fd_max30102 < 0) {
-        printf("[SENSOR] /dev/max30102 not found → SIM mode\n");
-        close(fd_adxl345);
-        fd_adxl345 = -1;
-        return 0;
-    }
+    g_max_online = (fd_max30102 >= 0);
+    if (!g_max_online)
+        printf("[SENSOR] /dev/max30102 not available (ppg will be marked invalid)\n");
 
-    g_mode = 1;
-    printf("[SENSOR] ADXL345 + MAX30102 detected → REAL mode\n");
-    return 1;
+    g_mode = (g_adxl_online || g_max_online) ? 1 : 0;
+    if (g_mode)
+        printf("[SENSOR] REAL mode: adxl345=%s max30102=%s\n",
+               g_adxl_online ? "on" : "off", g_max_online ? "on" : "off");
+    else
+        printf("[SENSOR] no sensor node found → SIM mode\n");
+    return g_mode;
 }
 
 static void sensors_close(void)
@@ -523,6 +549,13 @@ static void ppg_run_algorithm(void)
         &spo2, &spo2_ok, &hr, &hr_ok);
 
     if (hr_ok && hr > 0 && hr < 250) {
+        /* Maxim 参考算法内部按 FS=100 换算 (6000 / 峰值间隔样本数),
+           若实际喂入速率不是 100 Hz, 结果会整倍偏大/偏小, 这里按 --fs 折算。 */
+        if (g_ppg_fs != FS) {
+            double corrected = (double)hr * (double)g_ppg_fs / (double)FS;
+            int adj = (int)(corrected + 0.5);
+            if (adj > 0 && adj < 250) hr = adj;
+        }
         g_hr_result = hr;
         g_hr_spo2_valid = 1;
     }
@@ -590,35 +623,96 @@ static void generate_sim_data(monitor_data_t *out, int tick)
 /* ---- 真实传感器数据生成 ---- */
 static void generate_real_data(monitor_data_t *out)
 {
+    long long now_us = monotonic_us();
+
     /* ===== 读取 ADXL345 ===== */
     double dx, dy, dz;
-    if (adxl345_read(&dx, &dy, &dz) == 0) {
+    if (g_adxl_online && adxl345_read(&dx, &dy, &dz) == 0) {
         g_real_ax = dx;
         g_real_ay = dy;
         g_real_az = dz;
         adxl345_get_roll_pitch(dx, dy, dz, &g_real_roll, &g_real_pitch);
+        g_adxl_last_ok_us = now_us;
+        if (g_adxl_stale) {
+            g_adxl_stale = 0;
+            printf("[SENSOR] adxl345 recovered\n");
+        }
+    } else {
+        long long ref = g_adxl_last_ok_us ? g_adxl_last_ok_us : g_start_us;
+        if (now_us - ref > ADXL_STALE_US && !g_adxl_stale) {
+            g_adxl_stale = 1;
+            printf("[SENSOR] adxl345 stale: no sample for %ld ms\n",
+                   (long)((now_us - ref) / 1000));
+        }
     }
-    /* 容错: 若读取失败, 沿用上一帧值 */
 
-    out->ax = g_real_ax;
-    out->ay = g_real_ay;
-    out->az = g_real_az;
-    out->acc = sqrt(g_real_ax * g_real_ax
-                  + g_real_ay * g_real_ay
-                  + g_real_az * g_real_az);
-    out->pitch = g_real_pitch;
-    out->roll  = g_real_roll;
-    out->yaw   = 0.0;  /* ADXL345 无磁力计, yaw 不可得 */
+    if (g_adxl_stale) {
+        /* 失效时输出 0 而不是上一帧真值: 协议里加速度没有独立的 valid 位,
+           归零是唯一能让界面看出"这个传感器没在出数"的表达方式。 */
+        out->ax = 0.0;
+        out->ay = 0.0;
+        out->az = 0.0;
+        out->acc = 0.0;
+        out->pitch = 0.0;
+        out->roll  = 0.0;
+    } else {
+        out->ax = g_real_ax;
+        out->ay = g_real_ay;
+        out->az = g_real_az;
+        out->acc = sqrt(g_real_ax * g_real_ax
+                      + g_real_ay * g_real_ay
+                      + g_real_az * g_real_az);
+        out->pitch = g_real_pitch;
+        out->roll  = g_real_roll;
+    }
+    out->yaw = 0.0;  /* ADXL345 无磁力计, yaw 不可得 */
 
     /* ===== 读取 MAX30102 (非阻塞) ===== */
     unsigned int red_raw = 0, ir_raw = 0;
     int got_sample = 0;
-    if (fd_max30102 >= 0) {
+    if (g_max_online) {
         got_sample = (max30102_read_sample_nb(
                           fd_max30102, &red_raw, &ir_raw) == 0);
     }
 
     if (got_sample) {
+        g_max_last_ok_us = now_us;
+        if (g_max_stale) {
+            g_max_stale = 0;
+            printf("[SENSOR] max30102 recovered\n");
+        }
+
+        /* 输入速率统计: 每 5 s 报一次, 用来核对 --fs 与实际采样率是否一致 */
+        g_ppg_samples++;
+        g_ppg_rate_cnt++;
+        if (g_ppg_rate_start_us == 0)
+            g_ppg_rate_start_us = now_us;
+        if (now_us - g_ppg_rate_start_us >= 5000000LL) {
+            g_ppg_rate_hz = (double)g_ppg_rate_cnt * 1000000.0
+                          / (double)(now_us - g_ppg_rate_start_us);
+            printf("[PPG] input=%.2f Hz configured=%d Hz samples=%lu\n",
+                   g_ppg_rate_hz, g_ppg_fs, g_ppg_samples);
+            if (fabs(g_ppg_rate_hz - (double)g_ppg_fs) > 0.1 * (double)g_ppg_fs)
+                printf("[PPG] WARN rate mismatch: measured %.2f Hz vs --fs %d Hz\n",
+                       g_ppg_rate_hz, g_ppg_fs);
+
+            /* 用户没显式给 --fs 时, 用第一段实测值对齐一次:
+               心率算法的 FS 必须与实际输入速率一致, 否则结果会整倍偏大。 */
+            if (!g_fs_explicit && !g_fs_auto_aligned && g_ppg_rate_cnt >= 100) {
+                int measured = (int)(g_ppg_rate_hz + 0.5);
+                if (measured >= 25 && measured <= 500 &&
+                    abs(measured - g_ppg_fs) > g_ppg_fs / 10) {
+                    printf("[PPG] auto align fs: %d -> %d Hz (measured)\n",
+                           g_ppg_fs, measured);
+                    g_ppg_fs = measured;
+                    g_hr_spo2_valid = 0;    /* 旧结果按旧 FS 算的, 作废 */
+                }
+                g_fs_auto_aligned = 1;
+            }
+
+            g_ppg_rate_start_us = now_us;
+            g_ppg_rate_cnt = 0;
+        }
         /* 写入环形缓冲 */
         aun_red_buffer[g_ppg_buf_idx] = red_raw;
         aun_ir_buffer[g_ppg_buf_idx]  = ir_raw;
@@ -636,47 +730,65 @@ static void generate_real_data(monitor_data_t *out)
         out->red = (int)red_raw;
         out->ir  = (int)ir_raw;
     } else {
-        /* 无新采样, 沿用上一帧的 raw 值 */
+        /* 没有新采样: 先判是否已超时失效, 不能无条件沿用旧值 */
+        long long ref = g_max_last_ok_us ? g_max_last_ok_us : g_start_us;
+        if (now_us - ref > MAX_STALE_US && !g_max_stale) {
+            g_max_stale = 1;
+            g_hr_spo2_valid = 0;        /* 旧结果立即作废, 不再参与展示 */
+            printf("[SENSOR] max30102 stale: no sample for %ld ms\n",
+                   (long)((now_us - ref) / 1000));
+        }
     }
 
     /* 使用算法结果 (含有效性校验) */
-    if (g_hr_spo2_valid && g_hr_result > 0) {
+    if (g_max_stale) {
+        /* 传感器失效: 明确报失效, 而不是把上一帧心率当成当前值 */
+        out->hr      = 0;
+        out->spo2    = 0;
+        out->quality = "STALE";
+        out->contact = "LOST";
+    } else if (g_hr_spo2_valid && g_hr_result > 0) {
         out->hr   = g_hr_result;
         out->spo2 = (g_spo2_result > 0) ? g_spo2_result : 0;
         out->quality = "GOOD";
     } else {
         /* 尚未收敛: 占位值 */
-        if (out->hr   == 0) out->hr   = 0;
-        if (out->spo2 == 0) out->spo2 = 0;
+        out->hr   = 0;
+        out->spo2 = 0;
         out->quality = "WAIT";
     }
 
     /* 运动检测: 基于加速度变化 */
-    double acc_var = fabs(out->acc - 1.0);
-    if (acc_var < 0.1) {
-        out->motion  = "STATIC";
-    } else if (acc_var < 0.3) {
-        out->motion  = "WALK";
+    if (g_adxl_stale) {
+        out->motion = "STATIC";         /* 加速度已归零, 不再推断运动 */
     } else {
-        out->motion  = "RUN";
+        double acc_var = fabs(out->acc - 1.0);
+        if (acc_var < 0.1) {
+            out->motion  = "STATIC";
+        } else if (acc_var < 0.3) {
+            out->motion  = "WALK";
+        } else {
+            out->motion  = "RUN";
+        }
     }
 
-    /* 接触检测: 有心率 → OK, 否则 LOST */
-    if (g_hr_result > 0 && g_hr_spo2_valid)
+    /* 接触检测: 失效 → LOST; 有心率 → OK; 还没收敛 → INIT */
+    if (g_max_stale)
+        out->contact = "LOST";
+    else if (g_hr_result > 0 && g_hr_spo2_valid)
         out->contact = "OK";
     else if (g_ppg_buf_count > 500)
         out->contact = "LOST";
     else
         out->contact = "INIT";
 
-    /* 告警 */
+    /* 告警: 失效期间不产生基于旧值的告警 */
     out->alarm = "NORMAL";
-    if (g_hr_result > 0 && g_hr_result > 120)
-        out->alarm = "HIGH_HR";
-    if (g_hr_result > 0 && g_hr_result < 50)
-        out->alarm = "LOW_HR";
-    if (g_spo2_result > 0 && g_spo2_result < 90)
-        out->alarm = "LOW_SPO2";
+    if (!g_max_stale && g_hr_result > 0) {
+        if (g_hr_result > 120) out->alarm = "HIGH_HR";
+        if (g_hr_result < 50)  out->alarm = "LOW_HR";
+        if (g_spo2_result > 0 && g_spo2_result < 90) out->alarm = "LOW_SPO2";
+    }
 
     /* 时间戳 */
     time_t now = time(NULL);
@@ -881,7 +993,7 @@ static monitor_data_t g_ring[RING_CAPACITY];
 static int g_ring_head = 0;
 static int g_ring_tail = 0;
 static int g_ring_count = 0;
-static volatile int g_acq_running = 0;
+static atomic_int g_acq_running = 0;   /* 采集线程标志: 单写多读, 必须原子, volatile 不构成同步 */
 static acq_thread_t g_acq_thread;
 static int g_acq_thread_valid = 0;
 
@@ -935,10 +1047,20 @@ static void ring_notify_all(void)
 
 static void ring_wait(void)
 {
+    /* 带超时等待: 信号只置标志、不会唤醒条件变量, 若这里无限等,
+       一旦采集线程先退出 (硬件读取失败 / 已收到停止标志), 主线程会永久阻塞。
+       100 ms 醒来一次重查条件, 退出延迟上界 100 ms。 */
 #ifdef _WIN32
-    SleepConditionVariableCS(&g_ring_cond, &g_ring_mutex, INFINITE);
+    SleepConditionVariableCS(&g_ring_cond, &g_ring_mutex, RING_WAIT_MS);
 #else
-    pthread_cond_wait(&g_ring_cond, &g_ring_mutex);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += (long)RING_WAIT_MS * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec  += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(&g_ring_cond, &g_ring_mutex, &ts);
 #endif
 }
 
@@ -970,17 +1092,20 @@ static void ring_push(const monitor_data_t *data)
     ring_unlock();
 }
 
-/* 只返回最新样本，并丢弃更旧的积压样本。 */
+/* 只返回最新样本，并丢弃更旧的积压样本。
+ * 返回: 1 = 取到样本; 0 = 采集线程已停但缓冲区空; -1 = 收到停止请求。
+ * 区分 0 和 -1 是为了不让"采集线程停摆"在日志里被写成"客户端断开"。 */
 static int ring_pop_latest(monitor_data_t *out, int *discarded)
 {
     int latest;
     ring_lock();
-    while (g_ring_count == 0 && g_acq_running && !g_stop_requested)
+    while (g_ring_count == 0 && atomic_load(&g_acq_running) && !g_stop_requested)
         ring_wait();
 
     if (g_ring_count == 0) {
+        int stopped = (g_stop_requested != 0);
         ring_unlock();
-        return 0;
+        return stopped ? -1 : 0;
     }
 
     latest = (g_ring_head - 1 + RING_CAPACITY) % RING_CAPACITY;
@@ -998,7 +1123,7 @@ static void acquisition_loop(void)
     int tick = 0;
     long long next_acq_us = monotonic_us();
 
-    while (g_acq_running && !g_stop_requested) {
+    while (atomic_load(&g_acq_running) && !g_stop_requested) {
         monitor_data_t data;
         memset(&data, 0, sizeof(data));
 
@@ -1038,19 +1163,19 @@ static int acquisition_start(void)
         return 0;
 
     ring_clear();
-    g_acq_running = 1;
+    atomic_store(&g_acq_running, 1);
 #ifdef _WIN32
     {
         uintptr_t handle = _beginthreadex(NULL, 0, acquisition_entry, NULL, 0, NULL);
         if (handle == 0) {
-            g_acq_running = 0;
+            atomic_store(&g_acq_running, 0);
             return -1;
         }
         g_acq_thread = (HANDLE)handle;
     }
 #else
     if (pthread_create(&g_acq_thread, NULL, acquisition_entry, NULL) != 0) {
-        g_acq_running = 0;
+        atomic_store(&g_acq_running, 0);
         return -1;
     }
 #endif
@@ -1064,7 +1189,7 @@ static void acquisition_stop(void)
         return;
 
     ring_lock();
-    g_acq_running = 0;
+    atomic_store(&g_acq_running, 0);
     ring_notify_all();
     ring_unlock();
 
@@ -1129,6 +1254,7 @@ static void print_usage(const char *program)
     printf("  --rate R       send period in ms (default %d, range %d-%d)\n",
            DEFAULT_RATE_MS, MIN_RATE_MS, MAX_RATE_MS);
     printf("  --source S     data source: auto|sim|hw (default auto)\n");
+    printf("  --fs HZ        real sampling rate fed to the PPG algorithm (default %d)\n", FS);
     printf("  --drop N       drop every N-th $MON frame\n");
     printf("  --fragment     split each $MON frame into two TCP writes\n");
     printf("  --help         show this help\n");
@@ -1200,6 +1326,19 @@ static int parse_args(int argc, char **argv)
             }
             continue;
         }
+        if (strncmp(arg, "--fs", 4) == 0) {
+            const char *value = NULL;
+            if (arg[4] == '=')
+                value = arg + 5;
+            else if (arg[4] == '\0' && i + 1 < argc)
+                value = argv[++i];
+            if (parse_int_option(value, 25, 500, &g_ppg_fs) != 0) {
+                fprintf(stderr, "invalid --fs value (25-500)\n");
+                return -1;
+            }
+            g_fs_explicit = 1;
+            continue;
+        }
 
         fprintf(stderr, "unknown option: %s\n", arg);
         return -1;
@@ -1226,16 +1365,49 @@ static int socket_readable(int fd, long timeout_us)
 }
 
 /* 返回 0 表示收到 STOP，1 表示继续。 */
+/* 从 $CMD,<name>[,args]# 里取出命令字, 供整词比较。
+ * 返回 0 成功; -1 不是 $CMD 帧。 */
+static int parse_command_name(const char *cmd, char *name, size_t name_size)
+{
+    const char *p = cmd;
+    size_t i = 0;
+
+    if (!cmd || !name || name_size == 0)
+        return -1;
+    if (*p == '$')
+        p++;
+    if (strncmp(p, "CMD,", 4) != 0)
+        return -1;
+    p += 4;
+
+    while (*p && *p != ',' && *p != '#' && *p != '\r' && *p != '\n') {
+        if (i + 1 >= name_size)
+            return -1;                  /* 命令字超长, 直接判非法 */
+        name[i++] = *p++;
+    }
+    name[i] = '\0';
+    return (i > 0) ? 0 : -1;
+}
+
 static int handle_command_frame(const char *cmd, int client_fd,
                                 time_t start_time, int *uptime_sec)
 {
     char frame[FRAME_BUF_SIZE];
     char ack[FRAME_BUF_SIZE];
+    char name[32];
     int len;
 
     printf("[RECV] %s\n", cmd);
 
-    if (strstr(cmd, "GET_DEV")) {
+    /* 整词匹配: 原来用 strstr 子串匹配, $CMD,NOT_STOP# 也会命中 STOP 并断链 */
+    if (parse_command_name(cmd, name, sizeof(name)) != 0) {
+        len = build_ack_frame(ack, FRAME_BUF_SIZE, "?", "ERR", "MALFORMED FRAME");
+        send_all(client_fd, ack, len);
+        printf("[SEND] %s\n", ack);
+        return 1;
+    }
+
+    if (strcmp(name, "GET_DEV") == 0) {
         *uptime_sec = (int)(time(NULL) - start_time) + 1;
         len = build_dev_frame(frame, FRAME_BUF_SIZE, *uptime_sec);
         send_all(client_fd, frame, len);
@@ -1244,14 +1416,16 @@ static int handle_command_frame(const char *cmd, int client_fd,
         len = build_ack_frame(ack, FRAME_BUF_SIZE, "GET_DEV", "OK", "");
         send_all(client_fd, ack, len);
         printf("[SEND] %s\n", ack);
+        return 1;
     }
-    if (strstr(cmd, "START")) {
+    if (strcmp(name, "START") == 0) {
         len = build_ack_frame(ack, FRAME_BUF_SIZE,
                               "START", "OK", "STREAM ALWAYS ON");
         send_all(client_fd, ack, len);
         printf("[SEND] %s\n", ack);
+        return 1;
     }
-    if (strstr(cmd, "STOP")) {
+    if (strcmp(name, "STOP") == 0) {
         len = build_ack_frame(ack, FRAME_BUF_SIZE,
                               "STOP", "OK", "stream stopped");
         send_all(client_fd, ack, len);
@@ -1259,14 +1433,19 @@ static int handle_command_frame(const char *cmd, int client_fd,
         printf("[SERVER] client requested STOP, closing.\n");
         return 0;
     }
-    if (strstr(cmd, "MODE")) {
+    if (strcmp(name, "MODE") == 0) {
         const char *mode_str = g_mode ? "REAL" : "SIM";
         len = build_ack_frame(ack, FRAME_BUF_SIZE, "MODE", mode_str,
                               g_mode ? "hardware sensors" : "simulation");
         send_all(client_fd, ack, len);
         printf("[SEND] %s\n", ack);
+        return 1;
     }
 
+    /* 未知命令: 明确回 ERR, 不执行任何控制动作 */
+    len = build_ack_frame(ack, FRAME_BUF_SIZE, name, "ERR", "UNKNOWN CMD");
+    send_all(client_fd, ack, len);
+    printf("[SEND] %s\n", ack);
     return 1;
 }
 
@@ -1356,13 +1535,25 @@ int main(int argc, char **argv)
     srand((unsigned int)time(NULL));
     g_start_us = monotonic_us();
 
+#ifdef _WIN32
     signal(SIGINT, request_stop);
     signal(SIGTERM, request_stop);
 #ifdef SIGBREAK
     signal(SIGBREAK, request_stop);
 #endif
-#ifndef _WIN32
-    signal(SIGPIPE, SIG_IGN);
+#else
+    {
+        /* sigaction 语义比 signal 明确: 显式要求 SA_RESTART,
+           避免慢系统调用被信号打断后返回 EINTR 又要单独处理。 */
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = request_stop;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        sigaction(SIGINT,  &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+        signal(SIGPIPE, SIG_IGN);
+    }
 #endif
 
     ring_sync_init();
@@ -1413,9 +1604,9 @@ int main(int argc, char **argv)
     }
 
     print_usage(argv[0]);
-    printf("[CFG] source=%s interval=%dms fragment=%s dropEvery=%d\n",
+    printf("[CFG] source=%s interval=%dms fragment=%s dropEvery=%d ppg_fs=%d\n",
            g_source->name, g_opts.rate_ms,
-           g_opts.fragment ? "on" : "off", g_opts.drop_every);
+           g_opts.fragment ? "on" : "off", g_opts.drop_every, g_ppg_fs);
     printf("[SERVER] listening on 0.0.0.0:%d ...\n", PORT);
 
     /* ---- 主循环: 一次接受一个客户端 ---- */
@@ -1492,8 +1683,12 @@ int main(int argc, char **argv)
             /* ---- 从环形缓冲取当前最新样本并发送 $MON ---- */
             monitor_data_t data;
             int discarded = 0;
-            if (!ring_pop_latest(&data, &discarded))
+            int pop = ring_pop_latest(&data, &discarded);
+            if (pop <= 0) {
+                if (pop == 0)
+                    printf("[SERVER] acquisition stopped without data, closing client.\n");
                 break;
+            }
 
             len = build_mon_frame(frame, FRAME_BUF_SIZE, seq, &data);
             {

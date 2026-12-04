@@ -5,6 +5,10 @@
 // ProtocolParser 实现
 // ================================================================
 
+// 单帧最大长度。协议帧最长的是 $MON（18 字段，约 150 字节），
+// 512 足够覆盖正常帧；超过说明对端在发垃圾或协议不一致，必须丢。
+static const int kMaxFrameBytes = 512;
+
 QList<QString> ProtocolParser::appendData(const QByteArray &data)
 {
     QList<QString> frames;
@@ -26,8 +30,25 @@ QList<QString> ProtocolParser::appendData(const QByteArray &data)
 
         int hash = m_buffer.indexOf('#', dollar + 1);
         if (hash < 0) {
-            // 有 $ 但还没有 #，等待更多数据
+            // 有 $ 但还没有 #，等待更多数据；但缓存必须有上限
+            if (m_buffer.size() > kMaxFrameBytes) {
+                int lastDollar = m_buffer.lastIndexOf('$');
+                if (lastDollar > 0) {
+                    // 后面还有新的 $，从最后一个重新同步
+                    m_buffer.remove(0, lastDollar);
+                    continue;
+                }
+                // 整个缓存都是一条永远不结束的帧，直接丢弃
+                m_buffer.clear();
+                break;
+            }
             break;
+        }
+
+        if (hash - dollar + 1 > kMaxFrameBytes) {
+            // 结束符在，但帧本身超长：丢弃，继续找下一个
+            m_buffer.remove(0, hash + 1);
+            continue;
         }
 
         // 提取完整帧 (包含 $ 和 #)
@@ -66,9 +87,12 @@ bool parseMonFrame(const QString &frame, MonitorData *out)
 
     // v2: $MON,seq,ax,...,time# (18 字段)
     // v1: $MON,ax,...,time#      (17 字段, 兼容旧服务端)
-    const bool hasSeq = (fields.size() >= 18);
+    // 只接受这两种确定的字段数: ">=18" 会把任意扩展帧当 v2 静默接受
+    if (fields.size() != 17 && fields.size() != 18) return false;
+    if (fields.at(0) != "MON") return false;
+
+    const bool hasSeq = (fields.size() == 18);
     const int base = hasSeq ? 2 : 1;
-    if (fields.size() < base + 16) return false;
 
     bool ok = true;
 
@@ -105,9 +129,12 @@ bool parseMonFrame(const QString &frame, MonitorData *out)
     out->fingerDetected = (out->contactStatus == "OK");
 
     // 根据 quality 映射干扰等级
-    if (out->ppgStatus == "GOOD")      out->interference = "低";
-    else if (out->ppgStatus == "MID")  out->interference = "中";
-    else                               out->interference = "高";
+    // WAIT = 算法未收敛；STALE = 传感器超时未更新。二者都不能报成"高干扰"
+    if (out->ppgStatus == "GOOD")       out->interference = "低";
+    else if (out->ppgStatus == "MID")   out->interference = "中";
+    else if (out->ppgStatus == "WAIT")  out->interference = "等待";
+    else if (out->ppgStatus == "STALE") out->interference = "失效";
+    else                                out->interference = "未知";
 
     // 告警级别映射
     if (out->alarmDesc == "NORMAL")           out->alarmLevel = "无";
@@ -152,14 +179,17 @@ bool parseDevFrame(const QString &frame,
     if (body.endsWith('#'))   body.chop(1);
 
     QStringList fields = body.split(',');
-    if (fields.size() < 6) return false;
+    // $DEV,deviceName,appVersion,firmware,sampleRate,uptime# —— 固定 6 个字段
+    if (fields.size() != 6) return false;
+    if (fields.at(0) != "DEV") return false;
 
-    // $DEV,deviceName,appVersion,firmware,sampleRate,uptime#
     *deviceName = fields[1];
 
     bool ok = false;
     *sampleRate = fields[4].toInt(&ok);
     if (!ok) return false;
+    // 采样率做范围校验: 1 Hz 到 1 kHz 之外的数字说明帧已损坏
+    if (*sampleRate < 1 || *sampleRate > 1000) return false;
 
     return true;
 }

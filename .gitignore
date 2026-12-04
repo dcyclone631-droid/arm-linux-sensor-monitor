@@ -40,3 +40,6 @@ logs/*.log
 # Python cache
 __pycache__/
 *.pyc
+
+# 本地过程记录（面试素材等，只留在本机，不入库）
+.local-notes/

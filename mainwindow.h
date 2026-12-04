@@ -4,6 +4,7 @@
 #include <QMainWindow>
 #include <QElapsedTimer>
 #include <QString>
+#include <QVector>
 
 QT_BEGIN_NAMESPACE
 namespace Ui { class MainWindow; }
@@ -50,13 +51,6 @@ struct MonitorData
     float roll = 0.0f;
     float yaw = 0.0f;
 
-    // 生理统计
-    int avgHR = 0;
-    int maxHR = 0;
-    int minHR = 0;
-    int avgSpO2 = 0;
-    int minSpO2 = 0;
-
     // 网络
     quint32 sequence = 0;
     bool sequenceValid = false;
@@ -69,6 +63,14 @@ struct MonitorData
     QString alarmTime = "--";
     QString alarmDesc = "无";
     QString systemStatus = "正常";
+};
+
+// 生理统计窗口的单个样本 (只收有效值)
+struct PhysioSample
+{
+    qint64 ms = 0;
+    int hr = 0;
+    int spo2 = 0;
 };
 
 class MainWindow : public QMainWindow
@@ -98,6 +100,7 @@ private:
     void resetNetworkStats();
     void scheduleReconnect(const QString &reason);
     void updateSequenceStats(MonitorData &data);
+    void updatePhysioStats(const MonitorData &data);
     void setEndpointEditable(bool editable);
 
     Ui::MainWindow *ui;
@@ -139,6 +142,7 @@ private:
     QLabel *m_minHRLabel = nullptr;
     QLabel *m_avgSpO2Label = nullptr;
     QLabel *m_minSpO2Label = nullptr;
+    QVector<PhysioSample> m_physioWindow;   // 最近 60 s 的有效样本
 
     // 事件日志
     QTextEdit *m_logEdit = nullptr;

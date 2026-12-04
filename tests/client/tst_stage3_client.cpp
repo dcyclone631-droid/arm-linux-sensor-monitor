@@ -6,6 +6,7 @@
 #include <QVector>
 
 #include "mainwindow.h"
+#include "protocolparser.h"
 
 class Stage3ClientTest : public QObject
 {
@@ -87,6 +88,43 @@ private slots:
         qInfo() << "heartbeat_recovery_ms=" << recoveryMs;
 
         QVERIFY(QMetaObject::invokeMethod(&window, "onDisconnectClicked"));
+    }
+
+    // 2.8: 只接受 17/18 字段, 且帧类型必须是 MON
+    void parserFieldCountStrict()
+    {
+        MonitorData d;
+        QVERIFY(parseMonFrame(QString::fromUtf8(monFrame(1)), &d));
+        QVERIFY(!parseMonFrame("$XXX,1,0.01,0.02,0.98,1.00,78,97,20000,24000,"
+                               "0.0,0.0,0.0,STATIC,GOOD,OK,NORMAL,12:00:00#", &d));
+        // 19 字段: 多一个字段也不能当 v2 静默接受
+        QVERIFY(!parseMonFrame("$MON,1,0.01,0.02,0.98,1.00,78,97,20000,24000,"
+                               "0.0,0.0,0.0,STATIC,GOOD,OK,NORMAL,12:00:00,EXTRA#", &d));
+        // 16 字段: 少字段直接拒绝
+        QVERIFY(!parseMonFrame("$MON,0.01,0.02,0.98,1.00,78,97,20000,24000,"
+                               "0.0,0.0,0.0,STATIC,GOOD,OK,NORMAL#", &d));
+    }
+
+    // 2.3: 没有结束符的超长帧必须有上限, 清空后还能继续解析合法帧
+    void parserFrameLimitResync()
+    {
+        ProtocolParser parser;
+        QByteArray junk = "$MON," + QByteArray(2000, 'x');
+        QVERIFY(parser.appendData(junk).isEmpty());
+        QCOMPARE(parser.appendData(monFrame(9)).size(), 1);
+    }
+
+    // 3.5: WAIT 与 STALE 不能落成'高干扰'
+    void qualityMapping()
+    {
+        MonitorData d;
+        const QByteArray head = "$MON,1,0.01,0.02,0.98,1.00,78,97,20000,24000,"
+                                "0.0,0.0,0.0,STATIC,";
+        QVERIFY(parseMonFrame(QString::fromUtf8(head + "WAIT,INIT,NORMAL,12:00:00#"), &d));
+        QCOMPARE(d.interference, QString::fromUtf8("\u7b49\u5f85"));
+        QVERIFY(parseMonFrame(QString::fromUtf8(head + "STALE,LOST,NORMAL,12:00:00#"), &d));
+        QCOMPARE(d.interference, QString::fromUtf8("\u5931\u6548"));
+        QVERIFY(!d.fingerDetected);
     }
 };
 

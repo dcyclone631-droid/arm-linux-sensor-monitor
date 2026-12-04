@@ -25,11 +25,13 @@
 - `data_source_t` 统一数据源接口，支持 `--source auto|sim|hw`
 - 独立 50 Hz 采集线程与发送侧单样本环形缓冲解耦，优先发送最新数据
 - ADXL345 三轴加速度、Roll/Pitch 计算
-- MAX30102 红光/红外采样与心率、血氧算法
+- MAX30102 红光/红外采样与心率、血氧算法；`--fs` 对齐真实采样率（不给时按实测速率自动对齐一次），每 5 s 打印 `[PPG] input=`
+- ADXL345 / MAX30102 独立在线状态：单个传感器超时 1~2 s 判失效，`quality=STALE`、`contact=LOST`，旧心率不再冒充当前值
 - TCP `$TYPE,...,#` 文本协议
 - `$MON` 递增序号与 `$HBT` 心跳帧
 - 单调时钟绝对定时，支持 `--rate` / `--drop` / `--fragment` 故障注入
-- 命令缓冲区支持 TCP 粘包、拆包；SIGINT / SIGTERM / Ctrl+Break 优雅退出
+- 命令字整词匹配（`$CMD,NOT_STOP#` 不会触发停止），未知命令回 `$ACK,<cmd>,ERR,...`
+- 命令缓冲区支持 TCP 粘包、拆包；SIGINT / SIGTERM / Ctrl+Break 优雅退出（条件变量 100 ms 超时，停止请求不会被无限等待拖住）
 - Qt 客户端可配置 IP/端口，断线 3 秒自动重连
 - 6 秒无任何完整帧时判定心跳超时，主动断链并进入重连流程
 - 基于 `seq` 统计丢帧数与丢帧率，跳号写入事件日志
@@ -47,7 +49,6 @@ monitor007/
 ├── chartwidget.*           # 实时曲线控件
 ├── driver_demo_2440/       # ADXL345 / MAX30102 内核模块示例
 ├── proto/protocol.md       # 三端共享协议（v2 冻结）
-├── docs/design-notes.md   # 设计决策记录（协议、定时、缓冲的取舍）
 ├── tests/client/           # Qt 集成测试（重连/心跳/丢帧）
 ├── tools/                  # 阶段与最终验收脚本
 ├── logs/                   # 基线数据与验收记录
@@ -64,6 +65,7 @@ gcc mini_sim_server.c -O2 -o mini_sim_server.exe -lws2_32 -lwinmm -lm
 ./mini_sim_server.exe --source auto
 ./mini_sim_server.exe --drop 10
 ./mini_sim_server.exe --fragment
+./mini_sim_server.exe --source hw --fs 50   # 上板: 按实测采样率给算法
 ```
 
 ### 服务端（ARM Linux）
@@ -111,7 +113,9 @@ python tools/verify_stage1.py
 python tools/verify_stage2.py
 ```
 
-覆盖 SIM/AUTO/HW 数据源选择、命令粘包/拆包、STOP 响应与信号优雅退出，并回归阶段 1 全部协议测试。当前结果见 `logs/stage2-report.md`。
+覆盖 SIM/AUTO/HW 数据源选择、命令粘包/拆包、命令整词匹配（非法命令不触发控制、返回 ERR）、STOP 响应、信号优雅退出（含客户端正在收数据时的退出时延），并回归阶段 1 全部协议测试。当前结果见 `logs/stage2-report.md`。
+
+Qt 侧另有 3 个解析器用例：`$MON` 只接受 17/18 字段、超长未结束帧有上限且能重新同步、`WAIT`/`STALE` 不会显示成“高干扰”。
 
 ## 阶段 3 验收
 

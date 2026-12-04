@@ -932,6 +932,66 @@ void MainWindow::updateSequenceStats(MonitorData &data)
 
 // ==================== 数据刷新接口 ====================
 
+// 生理统计: 最近 60 s 滑动窗口，只纳入有效样本。
+// 无效值(0/WAIT/STALE)不参与计算，样本不足时显示 "--"，避免把 0 当成测量值。
+void MainWindow::updatePhysioStats(const MonitorData &data)
+{
+    const qint64 kWindowMs = 60000;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+
+    const bool valid = data.fingerDetected
+                    && data.heartRate > 0
+                    && data.ppgStatus != "WAIT"
+                    && data.ppgStatus != "STALE";
+    if (valid) {
+        PhysioSample s;
+        s.ms   = now;
+        s.hr   = data.heartRate;
+        s.spo2 = data.spo2;
+        m_physioWindow.append(s);
+    }
+
+    while (!m_physioWindow.isEmpty()
+           && now - m_physioWindow.first().ms > kWindowMs) {
+        m_physioWindow.removeFirst();
+    }
+
+    int hrCount = 0, hrSum = 0, hrMax = 0, hrMin = 0;
+    int spCount = 0, spSum = 0, spMin = 0;
+    for (int i = 0; i < m_physioWindow.size(); ++i) {
+        const PhysioSample &s = m_physioWindow.at(i);
+        if (s.hr > 0) {
+            if (hrCount == 0 || s.hr > hrMax) hrMax = s.hr;
+            if (hrCount == 0 || s.hr < hrMin) hrMin = s.hr;
+            hrSum += s.hr;
+            ++hrCount;
+        }
+        if (s.spo2 > 0) {
+            if (spCount == 0 || s.spo2 < spMin) spMin = s.spo2;
+            spSum += s.spo2;
+            ++spCount;
+        }
+    }
+
+    // 少于 3 个样本统计没有意义，按"数据不足"显示
+    if (hrCount < 3) {
+        m_avgHRLabel->setText("-- bpm");
+        m_maxHRLabel->setText("-- bpm");
+        m_minHRLabel->setText("-- bpm");
+    } else {
+        m_avgHRLabel->setText(QString::number(hrSum / hrCount) + " bpm");
+        m_maxHRLabel->setText(QString::number(hrMax) + " bpm");
+        m_minHRLabel->setText(QString::number(hrMin) + " bpm");
+    }
+    if (spCount < 3) {
+        m_avgSpO2Label->setText("-- %");
+        m_minSpO2Label->setText("-- %");
+    } else {
+        m_avgSpO2Label->setText(QString::number(spSum / spCount) + " %");
+        m_minSpO2Label->setText(QString::number(spMin) + " %");
+    }
+}
+
 void MainWindow::updateMonitorData(const MonitorData &data)
 {
     // ---- 生命体征 ----
@@ -962,6 +1022,8 @@ void MainWindow::updateMonitorData(const MonitorData &data)
     m_signalInterfLabel->setText(data.interference);
     QString interfColor = (data.interference == "低") ? "#22c55e"
                         : (data.interference == "中") ? "#eab308"
+                        : (data.interference == "等待") ? "#eab308"
+                        : (data.interference == "失效") ? "#8a9bb0"
                         : "#ff4444";
     m_signalInterfLabel->setStyleSheet(
         QString("font-size: 12px; color: %1; border: none;").arg(interfColor));
@@ -974,12 +1036,8 @@ void MainWindow::updateMonitorData(const MonitorData &data)
     m_rollLabel->setText(QString::number(data.roll, 'f', 1) + "°");
     m_yawLabel->setText(QString::number(data.yaw, 'f', 1) + "°");
 
-    // ---- 生理统计 ----
-    m_avgHRLabel->setText(QString::number(data.avgHR) + " bpm");
-    m_maxHRLabel->setText(QString::number(data.maxHR) + " bpm");
-    m_minHRLabel->setText(QString::number(data.minHR) + " bpm");
-    m_avgSpO2Label->setText(QString::number(data.avgSpO2) + " %");
-    m_minSpO2Label->setText(QString::number(data.minSpO2) + " %");
+    // ---- 生理统计（最近 60 s，只统计有效值）----
+    updatePhysioStats(data);
 
     // ---- 告警与系统 ----
     m_alarmStatusLabel->setText(data.currentStatus);
