@@ -45,7 +45,7 @@ monitor007/
 ├── chartwidget.*           # 实时曲线控件
 ├── driver_demo_2440/       # ADXL345 / MAX30102 内核模块示例
 ├── proto/protocol.md       # 三端共享协议（v2 冻结）
-├── docs/interview-cards.md # 面试讲解素材
+├── docs/design-notes.md   # 设计决策记录（协议、定时、缓冲的取舍）
 ├── tests/client/           # Qt 集成测试（重连/心跳/丢帧）
 ├── tools/                  # 阶段与最终验收脚本
 ├── logs/                   # 基线数据与验收记录
@@ -131,7 +131,7 @@ python tools/final_acceptance.py
 
 - 节拍精度：5.0000 fps
 - `--drop 50`：6 次准确跳号
-- 半帧处理：5492 帧无断裂，5493 次半帧读取
+- 半帧处理：`--rate 50` + 分片注入（每帧两片、间隔 100 ms）下 600 s 重组 5492 帧、5493 次半帧读取，0 序号断裂
 - 命令粘包、断线恢复、心跳超时、数据源切换：通过
 - 内存稳定：600 秒内私有内存波动 0.03 MB
 
